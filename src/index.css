@@ -1,0 +1,159 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: "Noto Sans Thai", system-ui, -apple-system, sans-serif;
+    background-color: #0b1020;
+    color: #f1f5f9;
+  }
+}
+
+.font-display {
+  font-family: "Cinzel", "Noto Sans Thai", serif;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.ro-panel {
+  background: rgba(13, 18, 34, 0.92);
+  border: 1px solid rgba(212, 175, 55, 0.35);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.ro-panel-light {
+  background: rgba(20, 27, 48, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.ro-btn-gold {
+  background: linear-gradient(180deg, #f5c451 0%, #d4941e 100%);
+  color: #1a1204;
+  border: 1px solid #ffe49e;
+  box-shadow: 0 4px 12px rgba(212, 148, 30, 0.35);
+}
+
+.ro-btn-gold:hover {
+  filter: brightness(1.08);
+}
+
+.ro-btn-gold:active {
+  transform: translateY(1px);
+}
+
+@keyframes dmgFloatNormal {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.75);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, -14px) scale(1.12);
+  }
+  75% {
+    opacity: 1;
+    transform: translate(-50%, -44px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -66px) scale(0.92);
+  }
+}
+
+@keyframes dmgFloatCrit {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.5);
+  }
+  16% {
+    opacity: 1;
+    transform: translate(-50%, -22px) scale(1.42);
+  }
+  32% {
+    opacity: 1;
+    transform: translate(-50%, -30px) scale(1.16);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, -68px) scale(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -95px) scale(0.96);
+  }
+}
+
+@keyframes mvpBannerPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.4);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -8px) scale(1.25);
+  }
+  40% {
+    transform: translate(-50%, -12px) scale(1);
+  }
+  85% {
+    opacity: 1;
+    transform: translate(-50%, -20px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -38px) scale(0.95);
+  }
+}
+
+.animate-dmg-normal {
+  animation: dmgFloatNormal 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-dmg-crit {
+  animation: dmgFloatCrit 1.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-mvp-banner {
+  animation: mvpBannerPop 3.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.crit-text-gradient {
+  background: linear-gradient(180deg, #fffbe0 0%, #ffd038 42%, #ff5a00 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 0 #3b0d00) drop-shadow(0 -1px 0 #3b0d00) drop-shadow(2px 0 0 #3b0d00) drop-shadow(-2px 0 0 #3b0d00) drop-shadow(0 0 12px rgba(255, 130, 0, 0.85));
+}
+
+.heal-text-gradient {
+  background: linear-gradient(180deg, #e8fff1 0%, #4ade80 55%, #16a34a 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 0 #052e16) drop-shadow(0 0 8px rgba(74, 222, 128, 0.65));
+}
+
+/* Custom slim scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 55, 0.45);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 175, 55, 0.75);
+}

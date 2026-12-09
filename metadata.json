@@ -1,0 +1,8 @@
+{
+  "name": "RAGNAROK: CHRONICLES OF MIDGARD",
+  "description": "Interactive 3D Action MMORPG inspired by Ragnarok Online & Mobile with 3 classes, real-time 3D customization, 4 world maps, dungeon instances, 3-player party, AI adventurers, and 5-minute MVP Boss raids.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
