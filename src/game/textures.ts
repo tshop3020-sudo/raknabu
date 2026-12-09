@@ -63,18 +63,24 @@ export function createGroundTexture(
 
   if (theme === 'grass') {
     // Rich painterly Ragnarok meadow with soft organic dappled turf
-    const baseGrad = ctx.createRadialGradient(size / 2, size / 2, 20, size / 2, size / 2, size * 0.8);
-    baseGrad.addColorStop(0, '#4f9e48');
-    baseGrad.addColorStop(1, '#3f8a3c');
+    const baseGrad = ctx.createRadialGradient(size / 2, size / 2, 20, size / 2, size / 2, size * 0.85);
+    baseGrad.addColorStop(0, '#58ad4e');
+    baseGrad.addColorStop(0.6, '#489643');
+    baseGrad.addColorStop(1, '#3b8238');
     ctx.fillStyle = baseGrad;
     ctx.fillRect(0, 0, size, size);
 
     // Soft organic meadow patches (seamless radial blobs)
-    const patchColors = ['rgba(104, 184, 78, 0.28)', 'rgba(54, 126, 56, 0.25)', 'rgba(134, 206, 94, 0.18)'];
-    for (let i = 0; i < 120; i++) {
+    const patchColors = [
+      'rgba(124, 204, 88, 0.3)',
+      'rgba(54, 126, 56, 0.25)',
+      'rgba(163, 230, 118, 0.18)',
+      'rgba(34, 102, 48, 0.2)',
+    ];
+    for (let i = 0; i < 150; i++) {
       const cx = (Math.sin(i * 12.9898) * 0.5 + 0.5) * size;
       const cy = (Math.cos(i * 78.233) * 0.5 + 0.5) * size;
-      const r = 22 + (i % 5) * 14;
+      const r = 20 + (i % 5) * 14;
       const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
       g.addColorStop(0, patchColors[i % patchColors.length]);
       g.addColorStop(1, 'rgba(0,0,0,0)');
@@ -85,10 +91,10 @@ export function createGroundTexture(
     }
 
     // Painterly grass blade strokes
-    for (let i = 0; i < 650; i++) {
+    for (let i = 0; i < 780; i++) {
       const gx = (Math.sin(i * 31.7) * 0.5 + 0.5) * size;
       const gy = (Math.cos(i * 19.3) * 0.5 + 0.5) * size;
-      ctx.strokeStyle = i % 3 === 0 ? 'rgba(163, 230, 118, 0.42)' : 'rgba(34, 94, 42, 0.35)';
+      ctx.strokeStyle = i % 3 === 0 ? 'rgba(190, 242, 134, 0.45)' : 'rgba(28, 86, 36, 0.34)';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(gx, gy);
@@ -96,13 +102,18 @@ export function createGroundTexture(
       ctx.stroke();
     }
 
-    // Subtle clover & daisy accents
-    for (let i = 0; i < 28; i++) {
+    // Clover & wildflower petals
+    for (let i = 0; i < 42; i++) {
       const fx = (Math.sin(i * 45.1) * 0.5 + 0.5) * size;
       const fy = (Math.cos(i * 63.9) * 0.5 + 0.5) * size;
-      ctx.fillStyle = i % 3 === 0 ? 'rgba(254, 240, 138, 0.85)' : 'rgba(255, 255, 255, 0.8)';
+      ctx.fillStyle =
+        i % 4 === 0
+          ? 'rgba(254, 240, 138, 0.9)'
+          : i % 4 === 1
+            ? 'rgba(249, 168, 212, 0.85)'
+            : 'rgba(255, 255, 255, 0.85)';
       ctx.beginPath();
-      ctx.arc(fx, fy, 2.5, 0, Math.PI * 2);
+      ctx.arc(fx, fy, 2.6, 0, Math.PI * 2);
       ctx.fill();
     }
     return finalizeTexture(canvas, anisotropy, 10, true);
@@ -110,17 +121,17 @@ export function createGroundTexture(
 
   if (theme === 'bamboo') {
     const grad = ctx.createLinearGradient(0, 0, size, size);
-    grad.addColorStop(0, '#366542');
-    grad.addColorStop(1, '#2b5236');
+    grad.addColorStop(0, '#3a6c47');
+    grad.addColorStop(1, '#2b5437');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);
 
-    for (let i = 0; i < 110; i++) {
+    for (let i = 0; i < 120; i++) {
       const cx = (Math.sin(i * 17.3) * 0.5 + 0.5) * size;
       const cy = (Math.cos(i * 53.1) * 0.5 + 0.5) * size;
       const r = 24 + (i % 4) * 12;
       const rg = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
-      rg.addColorStop(0, i % 2 === 0 ? 'rgba(90, 148, 76, 0.32)' : 'rgba(32, 64, 40, 0.36)');
+      rg.addColorStop(0, i % 2 === 0 ? 'rgba(96, 158, 82, 0.34)' : 'rgba(28, 58, 36, 0.36)');
       rg.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = rg;
       ctx.beginPath();
@@ -128,14 +139,14 @@ export function createGroundTexture(
       ctx.fill();
     }
 
-    for (let i = 0; i < 85; i++) {
+    for (let i = 0; i < 95; i++) {
       ctx.save();
       ctx.translate(
         (Math.sin(i * 23.1) * 0.5 + 0.5) * size,
         (Math.cos(i * 41.7) * 0.5 + 0.5) * size
       );
       ctx.rotate(i * 0.7);
-      ctx.fillStyle = 'rgba(163, 190, 104, 0.55)';
+      ctx.fillStyle = 'rgba(163, 190, 104, 0.58)';
       ctx.beginPath();
       ctx.ellipse(0, 0, 7, 2.2, 0, 0, Math.PI * 2);
       ctx.fill();
@@ -152,8 +163,8 @@ export function createGroundTexture(
     for (let x = 0; x < size; x += block) {
       const v = 32 + ((x * 5 + y * 9) % 16);
       const bGrad = ctx.createLinearGradient(x, y, x + block, y + block);
-      bGrad.addColorStop(0, `rgb(${v + 10}, ${v + 14}, ${v + 28})`);
-      bGrad.addColorStop(1, `rgb(${v - 6}, ${v - 2}, ${v + 10})`);
+      bGrad.addColorStop(0, `rgb(${v + 12}, ${v + 16}, ${v + 32})`);
+      bGrad.addColorStop(1, `rgb(${v - 6}, ${v - 2}, ${v + 12})`);
       ctx.fillStyle = bGrad;
       ctx.beginPath();
       ctx.roundRect(x + 2, y + 2, block - 4, block - 4, 5);
@@ -170,20 +181,20 @@ export function createWaterTexture(anisotropy = 4): THREE.CanvasTexture {
   const size = 256;
   const [canvas, ctx] = createCanvas(size);
   const grad = ctx.createLinearGradient(0, 0, size, size);
-  grad.addColorStop(0, '#0284c7');
+  grad.addColorStop(0, '#0369a1');
   grad.addColorStop(0.5, '#0ea5e9');
   grad.addColorStop(1, '#38bdf8');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
 
-  // Shimmering caustic waves
-  for (let i = 0; i < 28; i++) {
-    const y = (i / 28) * size;
-    ctx.strokeStyle = i % 2 === 0 ? 'rgba(224, 242, 254, 0.45)' : 'rgba(125, 211, 252, 0.35)';
-    ctx.lineWidth = 2.5;
+  // Shimmering caustic waves + bright water specular streaks
+  for (let i = 0; i < 32; i++) {
+    const y = (i / 32) * size;
+    ctx.strokeStyle = i % 2 === 0 ? 'rgba(224, 242, 254, 0.55)' : 'rgba(125, 211, 252, 0.38)';
+    ctx.lineWidth = i % 3 === 0 ? 3 : 2;
     ctx.beginPath();
     ctx.moveTo(0, y);
-    ctx.bezierCurveTo(size * 0.33, y + 12, size * 0.66, y - 12, size, y);
+    ctx.bezierCurveTo(size * 0.33, y + 14, size * 0.66, y - 14, size, y);
     ctx.stroke();
   }
   return finalizeTexture(canvas, anisotropy, 5, true);

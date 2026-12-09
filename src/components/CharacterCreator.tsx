@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { Shield, Sparkles, HeartHandshake, Play, RotateCw, Swords } from 'lucide-react';
+import { Crosshair, Shield, Sparkles, HeartHandshake, Play, RotateCw, Swords } from 'lucide-react';
 import {
   HAIR_COLORS,
   HEADGEARS,
@@ -257,7 +257,7 @@ export const CharacterCreator: React.FC<CharacterCreatorProps> = ({
                 className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300 flex items-center gap-1 cursor-pointer"
               >
                 <Swords className="w-3.5 h-3.5" />
-                ทดลองฟัน
+                ทดลองโจมตี
               </button>
             </div>
 
@@ -298,15 +298,17 @@ export const CharacterCreator: React.FC<CharacterCreatorProps> = ({
             <h2 className="text-base font-bold text-amber-300">1. เลือกสายอาชีพ (Class)</h2>
 
             <div className="grid grid-cols-1 gap-2.5">
-              {(['swordsman', 'mage', 'priest'] as JobClass[]).map((jobKey) => {
+              {(['swordsman', 'archer', 'mage', 'priest'] as JobClass[]).map((jobKey) => {
                 const info = JOB_INFO[jobKey];
                 const active = custom.job === jobKey;
                 const Icon =
                   jobKey === 'swordsman'
                     ? Shield
-                    : jobKey === 'mage'
-                      ? Sparkles
-                      : HeartHandshake;
+                    : jobKey === 'archer'
+                      ? Crosshair
+                      : jobKey === 'mage'
+                        ? Sparkles
+                        : HeartHandshake;
                 return (
                   <button
                     key={jobKey}

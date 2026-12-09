@@ -6,7 +6,14 @@
 import React, { Component, ErrorInfo, ReactNode, useEffect, useState } from 'react';
 import { CharacterCreator } from './components/CharacterCreator';
 import { GameView } from './components/GameView';
-import { createInitialSaveState, SAVE_STORAGE_KEY } from './game/data';
+import {
+  calcMaxExp,
+  calcMaxJobExp,
+  createInitialSaveState,
+  getTodayDateKey,
+  SAVE_STORAGE_KEY,
+  SKILLS_BY_JOB,
+} from './game/data';
 import { CharacterCustomization, SaveState } from './game/types';
 
 interface ErrorBoundaryState {
@@ -58,7 +65,58 @@ export default function App() {
       if (raw) {
         const parsed = JSON.parse(raw) as SaveState;
         if (parsed?.customization?.job && parsed?.stats) {
-          setSavedGame(parsed);
+          const defaultLevels: Record<string, number> = {};
+          SKILLS_BY_JOB[parsed.customization.job].forEach((sk) => {
+            defaultLevels[sk.id] = parsed.skillLevels?.[sk.id] ?? 1;
+          });
+          const todayKey = getTodayDateKey();
+          const sameDay = parsed.dailyQuests?.dateKey === todayKey;
+          const jobTier = parsed.jobTier ?? 1;
+          const rebirthCount = parsed.rebirthCount ?? 0;
+
+          setSavedGame({
+            ...parsed,
+            jobTier,
+            rebirthCount,
+            maxExp: calcMaxExp(parsed.baseLv || 1, rebirthCount),
+            maxJobExp: calcMaxJobExp(parsed.jobLv || 1, jobTier),
+            skillPoints: parsed.skillPoints ?? Math.max(2, (parsed.jobLv || 1) * 2),
+            skillLevels: defaultLevels,
+            equippedWingId: parsed.equippedWingId ?? 'none',
+            equippedCardIds: Array.isArray(parsed.equippedCardIds) ? parsed.equippedCardIds : [],
+            weaponCardSlots: Array.isArray(parsed.weaponCardSlots) ? parsed.weaponCardSlots : [],
+            armorCardSlots: Array.isArray(parsed.armorCardSlots) ? parsed.armorCardSlots : [],
+            activeArrowElement: parsed.activeArrowElement ?? 'neutral',
+            equippedPetId: parsed.equippedPetId ?? 'none',
+            unlockedPets: Array.isArray(parsed.unlockedPets) ? parsed.unlockedPets : [],
+            equippedMountId: parsed.equippedMountId ?? 'none',
+            unlockedMounts: Array.isArray(parsed.unlockedMounts) ? parsed.unlockedMounts : [],
+            isMounted: Boolean(parsed.isMounted),
+            towerFloor: parsed.towerFloor ?? 1,
+            bestTowerFloor: parsed.bestTowerFloor ?? 1,
+            gachaTickets: parsed.gachaTickets ?? 2,
+            dailyQuests: sameDay
+              ? parsed.dailyQuests
+              : { dateKey: todayKey, progress: {}, claimed: {} },
+            handbook: {
+              monstersKilled: parsed.handbook?.monstersKilled ?? {},
+              itemsCollected: Array.isArray(parsed.handbook?.itemsCollected)
+                ? parsed.handbook.itemsCollected
+                : [],
+              cardsCollected: Array.isArray(parsed.handbook?.cardsCollected)
+                ? parsed.handbook.cardsCollected
+                : [],
+            },
+            settings: {
+              ...parsed.settings,
+              autoBattleMode: parsed.settings?.autoBattleMode ?? 'roam',
+              autoHealHp: parsed.settings?.autoHealHp ?? true,
+              autoHealHpPct: parsed.settings?.autoHealHpPct ?? 65,
+              autoHealSp: parsed.settings?.autoHealSp ?? true,
+              autoHealSpPct: parsed.settings?.autoHealSpPct ?? 40,
+              autoSellJunk: parsed.settings?.autoSellJunk ?? false,
+            },
+          });
         }
       }
     } catch {

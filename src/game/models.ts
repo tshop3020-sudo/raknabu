@@ -6,7 +6,15 @@ import {
   createMagicCircleTexture,
   createWoodTexture,
 } from './textures';
-import { CharacterCustomization, HeadgearId, JobClass } from './types';
+import {
+  CharacterCustomization,
+  HeadgearId,
+  JobClass,
+  JobTier,
+  MountId,
+  PetId,
+  WingId,
+} from './types';
 
 let sharedShadowTex: THREE.CanvasTexture | null = null;
 function getShadowTex(): THREE.CanvasTexture {
@@ -42,8 +50,14 @@ export interface ArticulatedCharacter {
 
 export function buildCharacterMesh(
   custom: CharacterCustomization,
-  refineLevel = 0
+  refineLevel = 0,
+  isGoldenBoss = false,
+  jobTier?: JobTier,
+  rebirthCount = 0
 ): ArticulatedCharacter {
+  const tier: JobTier = custom.jobTier ?? jobTier ?? 1;
+  const isReborn = rebirthCount > 0 || tier === 3;
+
   const root = new THREE.Group();
   root.add(createContactShadow(0.62));
 
@@ -61,9 +75,11 @@ export function buildCharacterMesh(
     metalness: 0.12,
   });
   const trimGoldMat = new THREE.MeshStandardMaterial({
-    color: '#fbbf24',
-    roughness: 0.22,
-    metalness: 0.85,
+    color: tier >= 2 ? '#fde047' : '#fbbf24',
+    roughness: 0.2,
+    metalness: 0.88,
+    emissive: isReborn ? '#d97706' : '#000000',
+    emissiveIntensity: isReborn ? 0.35 : 0,
   });
   const leatherMat = new THREE.MeshStandardMaterial({
     color: '#452719',
@@ -122,11 +138,15 @@ export function buildCharacterMesh(
   buckle.position.set(0, 0.66, 0.34);
   bodyPivot.add(buckle);
 
-  // Job-specific chest & cape silhouette
+  // Job-specific chest & cape silhouette (+ Class 2 / Rebirth tier enhancements)
   if (custom.job === 'swordsman') {
     const breastplate = new THREE.Mesh(
       new THREE.BoxGeometry(0.56, 0.38, 0.38),
-      new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.25, metalness: 0.82 })
+      new THREE.MeshStandardMaterial({
+        color: tier >= 2 ? '#f8fafc' : '#cbd5e1',
+        roughness: 0.22,
+        metalness: 0.85,
+      })
     );
     breastplate.position.y = 0.96;
     breastplate.castShadow = true;
@@ -135,55 +155,89 @@ export function buildCharacterMesh(
     // Shoulder pauldrons
     for (const side of [-1, 1]) {
       const pauldron = new THREE.Mesh(
-        new THREE.SphereGeometry(0.19, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.6),
+        new THREE.SphereGeometry(tier >= 2 ? 0.23 : 0.19, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.6),
         trimGoldMat
       );
-      pauldron.position.set(side * 0.38, 1.15, 0);
+      pauldron.position.set(side * 0.39, 1.16, 0);
       pauldron.rotation.z = -side * 0.35;
       pauldron.castShadow = true;
       bodyPivot.add(pauldron);
     }
 
-    // Flowing back cape
+    // Flowing back cape (longer & crimson-gold for Tier 2/3)
     const cape = new THREE.Mesh(
-      new THREE.BoxGeometry(0.52, 0.68, 0.06),
-      new THREE.MeshStandardMaterial({ color: '#b91c1c', roughness: 0.72 })
+      new THREE.BoxGeometry(tier >= 2 ? 0.62 : 0.52, tier >= 2 ? 0.82 : 0.68, 0.06),
+      new THREE.MeshStandardMaterial({ color: tier === 3 ? '#7f1d1d' : '#b91c1c', roughness: 0.72 })
     );
-    cape.position.set(0, 0.84, -0.26);
+    cape.position.set(0, 0.82, -0.26);
     cape.rotation.x = 0.18;
     cape.castShadow = true;
     bodyPivot.add(cape);
   } else if (custom.job === 'mage') {
-    // High arcane collar + robe skirt
     const skirt = new THREE.Mesh(
-      new THREE.ConeGeometry(0.46, 0.48, 12, 1, true),
-      outfitMat
+      new THREE.ConeGeometry(tier >= 2 ? 0.52 : 0.46, 0.48, 12, 1, true),
+      outfitMat.clone()
     );
-    skirt.material = outfitMat.clone();
-    skirt.material.side = THREE.DoubleSide;
+    (skirt.material as THREE.MeshStandardMaterial).side = THREE.DoubleSide;
     skirt.position.y = 0.56;
     bodyPivot.add(skirt);
 
     const collar = new THREE.Mesh(
-      new THREE.TorusGeometry(0.28, 0.06, 8, 16, Math.PI * 1.4),
+      new THREE.TorusGeometry(tier >= 2 ? 0.33 : 0.28, 0.065, 8, 16, Math.PI * 1.45),
       trimGoldMat
     );
     collar.position.set(0, 1.22, -0.02);
     collar.rotation.x = Math.PI / 2;
     collar.rotation.z = Math.PI * 0.8;
     bodyPivot.add(collar);
+  } else if (custom.job === 'archer') {
+    const pauldron = new THREE.Mesh(
+      new THREE.SphereGeometry(tier >= 2 ? 0.21 : 0.18, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.6),
+      tier >= 2 ? trimGoldMat : leatherMat
+    );
+    pauldron.position.set(-0.37, 1.14, 0);
+    pauldron.rotation.z = 0.35;
+    pauldron.castShadow = true;
+    bodyPivot.add(pauldron);
+
+    if (tier >= 2) {
+      const scarf = new THREE.Mesh(
+        new THREE.BoxGeometry(0.32, 0.56, 0.06),
+        new THREE.MeshStandardMaterial({ color: '#059669', roughness: 0.6 })
+      );
+      scarf.position.set(-0.14, 0.88, -0.24);
+      scarf.rotation.x = 0.2;
+      bodyPivot.add(scarf);
+    }
+
+    const quiver = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.09, 0.56, 8),
+      leatherMat
+    );
+    quiver.position.set(0.12, 0.96, -0.32);
+    quiver.rotation.z = -0.32;
+    quiver.rotation.x = 0.15;
+    quiver.castShadow = true;
+    bodyPivot.add(quiver);
+
+    const featherMat = new THREE.MeshStandardMaterial({ color: '#34d399', roughness: 0.5 });
+    for (let i = -1; i <= 1; i++) {
+      const fletch = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.14, 5), featherMat);
+      fletch.position.set(0.2 + i * 0.04, 1.28, -0.34);
+      fletch.rotation.z = -0.32;
+      bodyPivot.add(fletch);
+    }
   } else {
-    // Priest stole & golden cross brooch
     const stole = new THREE.Mesh(
-      new THREE.BoxGeometry(0.16, 0.58, 0.42),
+      new THREE.BoxGeometry(tier >= 2 ? 0.2 : 0.16, 0.58, 0.42),
       new THREE.MeshStandardMaterial({ color: '#fef9c3', roughness: 0.55 })
     );
     stole.position.y = 0.9;
     bodyPivot.add(stole);
 
     const wingL = new THREE.Mesh(
-      new THREE.BoxGeometry(0.28, 0.14, 0.05),
-      new THREE.MeshStandardMaterial({ color: '#ffffff', emissive: '#fef08a', emissiveIntensity: 0.35 })
+      new THREE.BoxGeometry(tier >= 2 ? 0.36 : 0.28, 0.14, 0.05),
+      new THREE.MeshStandardMaterial({ color: '#ffffff', emissive: '#fef08a', emissiveIntensity: 0.45 })
     );
     wingL.position.set(-0.24, 1.04, -0.26);
     wingL.rotation.z = 0.35;
@@ -191,6 +245,40 @@ export function buildCharacterMesh(
     wingR.position.x = 0.24;
     wingR.rotation.z = -0.35;
     bodyPivot.add(wingL, wingR);
+  }
+
+  // Tier 2 Royal Crest / Mantle trim
+  if (tier >= 2) {
+    const crest = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), trimGoldMat);
+    crest.position.set(0, 1.08, 0.32);
+    bodyPivot.add(crest);
+  }
+
+  // Fashion Wings on Back
+  if (custom.wings && custom.wings !== 'none') {
+    const wingsMesh = buildWingsMesh(custom.wings);
+    wingsMesh.position.set(0, 1.02, -0.26);
+    bodyPivot.add(wingsMesh);
+  }
+
+  // Golden Rebirth Aura around character feet & floating back ring
+  if (isReborn) {
+    const auraRingMat = new THREE.MeshBasicMaterial({
+      color: '#fbbf24',
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const feetRing = new THREE.Mesh(new THREE.RingGeometry(0.68, 0.88, 32), auraRingMat);
+    feetRing.rotation.x = -Math.PI / 2;
+    feetRing.position.y = 0.05;
+    root.add(feetRing);
+
+    const backHalo = new THREE.Mesh(new THREE.TorusGeometry(0.75, 0.04, 8, 32), auraRingMat);
+    backHalo.position.set(0, 1.15, -0.28);
+    bodyPivot.add(backHalo);
   }
 
   // Arms
@@ -212,7 +300,7 @@ export function buildCharacterMesh(
   bodyPivot.add(leftArm, rightArm);
 
   // Weapon attached to Right Arm
-  const weaponGroup = buildWeaponMesh(custom.job, refineLevel);
+  const weaponGroup = buildWeaponMesh(custom.job, refineLevel, isGoldenBoss);
   weaponGroup.position.set(0, -0.36, 0.14);
   weaponGroup.rotation.x = Math.PI * 0.38;
   rightArm.add(weaponGroup);
@@ -225,39 +313,23 @@ export function buildCharacterMesh(
   const eyeColor =
     custom.job === 'swordsman'
       ? '#dc2626'
-      : custom.job === 'mage'
-        ? '#2563eb'
-        : '#10b981';
+      : custom.job === 'archer'
+        ? '#059669'
+        : custom.job === 'mage'
+          ? '#2563eb'
+          : '#10b981';
   const faceTex = createAnimeFaceTexture(custom.skinTone, eyeColor);
   const faceMat = new THREE.MeshStandardMaterial({ map: faceTex, roughness: 0.65 });
 
-  // Head sphere + flat textured front face plate
   const headBase = new THREE.Mesh(new THREE.SphereGeometry(0.36, 18, 16), skinMat);
   headBase.castShadow = true;
   headGroup.add(headBase);
 
-  const facePlane = new THREE.Mesh(new THREE.CircleGeometry(0.31, 20), faceMat);
-  facePlane.position.set(0, -0.02, 0.23);
-  facePlane.rotation.y = 0;
-  // Curve face slightly forward by using a front hemisphere cap
-  const faceCap = new THREE.Mesh(
-    new THREE.SphereGeometry(0.364, 18, 14, -Math.PI * 0.34, Math.PI * 0.68, Math.PI * 0.24, Math.PI * 0.56),
-    faceMat
-  );
-  faceCap.rotation.y = Math.PI / 2 - Math.PI * 0.5;
-  // Better: align UVs cleanly with a slightly curved plane or direct front sphere segment
-  facePlane.visible = false;
-  faceCap.visible = false;
-
-  const frontDisc = new THREE.Mesh(new THREE.PlaneGeometry(0.52, 0.52), faceMat);
-  frontDisc.position.set(0, -0.02, 0.345);
-  // Actually let's use a slightly recessed textured rounded box face or curved patch
   const headBox = new THREE.Mesh(
     new THREE.BoxGeometry(0.64, 0.62, 0.62),
     [skinMat, skinMat, skinMat, skinMat, faceMat, skinMat]
   );
   headBox.castShadow = true;
-  // Blend chibi roundness + crisp anime face
   headBase.scale.set(1.02, 0.96, 0.94);
   headBox.scale.set(0.86, 0.86, 0.86);
   headBox.position.z = 0.07;
@@ -319,14 +391,23 @@ export function buildCharacterMesh(
   return { root, bodyPivot, headGroup, leftArm, rightArm, leftLeg, rightLeg };
 }
 
-function buildWeaponMesh(job: JobClass, refineLevel: number): THREE.Group {
+function getRefineAuraColor(refineLevel: number): string | null {
+  if (refineLevel >= 15) return '#ef4444'; // +15 Crimson Red Aura
+  if (refineLevel >= 10) return '#fbbf24'; // +10..+14 Radiant Gold Aura
+  if (refineLevel >= 7) return '#38bdf8';  // +7..+9 Azure Blue Aura
+  if (refineLevel >= 4) return '#f59e0b';  // +4..+6 Amber Glow
+  return null;
+}
+
+function buildWeaponMesh(job: JobClass, refineLevel: number, isGoldenBoss = false): THREE.Group {
   const g = new THREE.Group();
+  const auraColor = getRefineAuraColor(refineLevel);
   const metalMat = new THREE.MeshStandardMaterial({
-    color: refineLevel >= 5 ? '#fef08a' : '#e2e8f0',
-    roughness: 0.16,
-    metalness: 0.9,
-    emissive: refineLevel >= 4 ? '#f59e0b' : '#000000',
-    emissiveIntensity: refineLevel >= 4 ? 0.35 : 0,
+    color: isGoldenBoss ? '#fde047' : refineLevel >= 7 ? '#f8fafc' : '#e2e8f0',
+    roughness: isGoldenBoss ? 0.12 : 0.16,
+    metalness: 0.92,
+    emissive: auraColor ?? (isGoldenBoss ? '#f59e0b' : '#000000'),
+    emissiveIntensity: refineLevel >= 15 ? 0.95 : refineLevel >= 10 ? 0.72 : refineLevel >= 7 ? 0.55 : isGoldenBoss ? 0.55 : refineLevel >= 4 ? 0.3 : 0,
   });
   const handleMat = new THREE.MeshStandardMaterial({ color: '#5c3419', roughness: 0.8 });
   const goldMat = new THREE.MeshStandardMaterial({ color: '#fbbf24', roughness: 0.25, metalness: 0.85 });
@@ -350,15 +431,56 @@ function buildWeaponMesh(job: JobClass, refineLevel: number): THREE.Group {
     const orb = new THREE.Mesh(
       new THREE.OctahedronGeometry(0.11, 0),
       new THREE.MeshStandardMaterial({
-        color: '#38bdf8',
-        emissive: '#0284c7',
-        emissiveIntensity: 0.9,
+        color: auraColor ?? '#38bdf8',
+        emissive: auraColor ?? '#0284c7',
+        emissiveIntensity: 0.95,
         roughness: 0.15,
         metalness: 0.4,
       })
     );
     orb.position.y = 1.12;
     g.add(shaft, ring, orb);
+  } else if (job === 'archer') {
+    const bowWood = new THREE.MeshStandardMaterial({
+      color: isGoldenBoss ? '#fbbf24' : refineLevel >= 7 ? '#fef08a' : '#854d0e',
+      roughness: isGoldenBoss ? 0.16 : 0.45,
+      metalness: isGoldenBoss ? 0.9 : refineLevel >= 5 ? 0.65 : 0.1,
+      emissive: auraColor ?? (isGoldenBoss ? '#f59e0b' : '#000000'),
+      emissiveIntensity: refineLevel >= 7 ? 0.55 : isGoldenBoss ? 0.45 : 0,
+    });
+    const bowArc = new THREE.Mesh(
+      new THREE.TorusGeometry(0.56, 0.036, 8, 20, Math.PI * 1.15),
+      bowWood
+    );
+    bowArc.position.set(0, 0.2, 0.12);
+    bowArc.rotation.y = Math.PI / 2;
+    bowArc.rotation.z = -Math.PI * 0.575;
+    bowArc.castShadow = true;
+
+    const stringMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.008, 0.008, 1.04, 6),
+      new THREE.MeshBasicMaterial({ color: '#e2e8f0' })
+    );
+    stringMesh.position.set(0, 0.2, -0.02);
+
+    const arrowShaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.015, 0.015, 0.72, 6),
+      goldMat
+    );
+    arrowShaft.rotation.x = Math.PI / 2;
+    arrowShaft.position.set(0, 0.2, 0.34);
+
+    const arrowTip = new THREE.Mesh(
+      new THREE.ConeGeometry(0.045, 0.14, 5),
+      new THREE.MeshStandardMaterial({
+        color: auraColor ?? '#34d399',
+        emissive: auraColor ?? '#10b981',
+        emissiveIntensity: 0.75,
+      })
+    );
+    arrowTip.rotation.x = Math.PI / 2;
+    arrowTip.position.set(0, 0.2, 0.72);
+    g.add(bowArc, stringMesh, arrowShaft, arrowTip);
   } else {
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.04, 1.12, 8), goldMat);
     shaft.position.y = 0.45;
@@ -368,10 +490,88 @@ function buildWeaponMesh(job: JobClass, refineLevel: number): THREE.Group {
     crossH.position.y = 1.15;
     const gem = new THREE.Mesh(
       new THREE.SphereGeometry(0.06, 10, 10),
-      new THREE.MeshStandardMaterial({ color: '#4ade80', emissive: '#22c55e', emissiveIntensity: 0.8 })
+      new THREE.MeshStandardMaterial({ color: auraColor ?? '#4ade80', emissive: auraColor ?? '#22c55e', emissiveIntensity: 0.9 })
     );
     gem.position.set(0, 1.15, 0.03);
     g.add(shaft, crossV, crossH, gem);
+  }
+
+  // +7 Blue, +10 Gold, +15 Red Weapon Aura Sheath & Halo Rings
+  if (auraColor && refineLevel >= 7) {
+    const sheathMat = new THREE.MeshBasicMaterial({
+      color: auraColor,
+      transparent: true,
+      opacity: refineLevel >= 15 ? 0.52 : refineLevel >= 10 ? 0.42 : 0.32,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const auraCylinder = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.08, 1.05, 10, 1, true),
+      sheathMat
+    );
+    auraCylinder.position.y = job === 'archer' ? 0.3 : 0.72;
+    g.add(auraCylinder);
+
+    const ringCount = refineLevel >= 15 ? 3 : refineLevel >= 10 ? 2 : 1;
+    for (let r = 0; r < ringCount; r++) {
+      const auraRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.16 + r * 0.04, 0.022, 8, 18),
+        sheathMat
+      );
+      auraRing.rotation.x = Math.PI / 2;
+      auraRing.position.y = (job === 'archer' ? 0.2 : 0.45) + r * 0.32;
+      g.add(auraRing);
+    }
+  }
+
+  return g;
+}
+
+export function buildWingsMesh(wingId: WingId): THREE.Group {
+  const g = new THREE.Group();
+  if (wingId === 'none') return g;
+
+  const isDevil = wingId === 'devil_wings';
+  const isValkyrie = wingId === 'valkyrie_wings';
+  const isFlame = wingId === 'flame_wings';
+
+  const mainColor = isDevil
+    ? '#4c0519'
+    : isValkyrie
+      ? '#fef08a'
+      : isFlame
+        ? '#f97316'
+        : '#f8fafc';
+  const emissiveColor = isDevil
+    ? '#be123c'
+    : isValkyrie
+      ? '#f59e0b'
+      : isFlame
+        ? '#ef4444'
+        : '#bae6fd';
+
+  const wingMat = new THREE.MeshStandardMaterial({
+    color: mainColor,
+    emissive: emissiveColor,
+    emissiveIntensity: isFlame || isValkyrie ? 0.65 : 0.35,
+    roughness: 0.3,
+    metalness: isValkyrie ? 0.5 : 0.15,
+  });
+
+  for (const side of [-1, 1]) {
+    const wing = new THREE.Group();
+    const upper = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.26, 0.05), wingMat);
+    upper.position.set(side * 0.42, 0.18, 0);
+    upper.rotation.z = side * 0.38;
+    const mid = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.2, 0.05), wingMat);
+    mid.position.set(side * 0.36, -0.02, 0.02);
+    mid.rotation.z = side * 0.15;
+    const lower = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.52, 4), wingMat);
+    lower.position.set(side * 0.42, -0.22, 0);
+    lower.rotation.z = side * 2.4;
+    wing.rotation.y = side * -0.28;
+    wing.add(upper, mid, lower);
+    g.add(wing);
   }
   return g;
 }
@@ -1038,3 +1238,108 @@ export function buildStoneArchRuin(): THREE.Group {
   g.add(lintel, gem);
   return g;
 }
+
+export function buildPetMesh(petId: PetId): THREE.Group {
+  if (petId === 'poring_pet') {
+    return buildMonsterMesh('poring', 0.56);
+  }
+  if (petId === 'lunatic_pet') {
+    return buildMonsterMesh('lunatic', 0.58);
+  }
+  if (petId === 'wolf_pet') {
+    return buildMonsterMesh('wolf', 0.54);
+  }
+  if (petId === 'bapho_jr_pet') {
+    return buildMonsterMesh('baphomet', 0.42);
+  }
+  return new THREE.Group();
+}
+
+export function buildMountMesh(mountId: MountId): THREE.Group {
+  const g = new THREE.Group();
+  if (mountId === 'none') return g;
+
+  if (mountId === 'peco_peco') {
+    const featherMat = new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.6 });
+    const bellyMat = new THREE.MeshStandardMaterial({ color: '#fef3c7', roughness: 0.65 });
+    const beakMat = new THREE.MeshStandardMaterial({ color: '#ea580c', roughness: 0.4 });
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.55, 14, 12), featherMat);
+    body.scale.set(0.95, 0.85, 1.35);
+    body.position.set(0, 0.72, -0.08);
+    body.castShadow = true;
+
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 0.68, 10), featherMat);
+    neck.position.set(0, 1.15, 0.56);
+    neck.rotation.x = 0.25;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.24, 12, 10), featherMat);
+    head.position.set(0, 1.5, 0.7);
+    const beak = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.26, 6), beakMat);
+    beak.rotation.x = Math.PI / 2;
+    beak.position.set(0, 1.46, 0.96);
+    const crest = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.28, 6), beakMat);
+    crest.position.set(0, 1.76, 0.66);
+    crest.rotation.x = -0.35;
+
+    for (const sx of [-0.22, 0.22]) {
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.05, 0.52, 8), beakMat);
+      leg.position.set(sx, 0.26, 0);
+      const wing = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.42, 0.65), bellyMat);
+      wing.position.set(sx * 2.1, 0.78, -0.1);
+      g.add(leg, wing);
+    }
+    g.add(body, neck, head, beak, crest);
+  } else {
+    // Battle Wolf Mount
+    const furMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.7 });
+    const armorMat = new THREE.MeshStandardMaterial({ color: '#fbbf24', roughness: 0.25, metalness: 0.85 });
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.54, 1.35), furMat);
+    torso.position.set(0, 0.66, 0);
+    torso.castShadow = true;
+    const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.14, 0.58), armorMat);
+    saddle.position.set(0, 0.96, -0.05);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.44, 0.54), furMat);
+    head.position.set(0, 1.0, 0.72);
+    const snout = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.22, 0.34), furMat);
+    snout.position.set(0, 0.9, 1.04);
+    for (const lx of [-0.24, 0.24]) {
+      for (const lz of [-0.45, 0.45]) {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.5, 0.15), furMat);
+        leg.position.set(lx, 0.25, lz);
+        g.add(leg);
+      }
+      const eye = new THREE.Mesh(
+        new THREE.SphereGeometry(0.05, 6, 6),
+        new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+      );
+      eye.position.set(lx * 0.65, 1.08, 0.99);
+      g.add(eye);
+    }
+    g.add(torso, saddle, head, snout);
+  }
+
+  return g;
+}
+
+export function buildNavArrowMesh(): THREE.Group {
+  const g = new THREE.Group();
+  const arrowMat = new THREE.MeshBasicMaterial({
+    color: '#38bdf8',
+    transparent: true,
+    opacity: 0.85,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const tip = new THREE.Mesh(new THREE.ConeGeometry(0.26, 0.52, 4), arrowMat);
+  tip.rotation.x = Math.PI / 2;
+  tip.rotation.y = Math.PI / 4;
+  tip.position.set(0, 0.16, 1.35);
+
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.85, 1.0, 24), arrowMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.06;
+
+  g.add(tip, ring);
+  return g;
+}
+

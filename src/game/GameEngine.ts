@@ -1,12 +1,21 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
+  calcMaxExp,
+  calcMaxJobExp,
   computeDerivedStats,
+  ELEMENT_INFO,
   ITEM_CATALOG,
   MAPS,
   MONSTERS,
   NPCS,
+  QUESTS,
   SKILLS_BY_JOB,
+  getElementMultiplier,
 } from './data';
 import { soundEngine } from './audio';
 import {
@@ -19,7 +28,10 @@ import {
   buildLootDropMesh,
   buildMedievalHouse,
   buildMonsterMesh,
+  buildMountMesh,
+  buildNavArrowMesh,
   buildNpcMarker,
+  buildPetMesh,
   buildPronteraFountain,
   buildRockCluster,
   buildStoneArchRuin,
@@ -27,9 +39,11 @@ import {
 } from './models';
 import { createGroundTexture, createWaterTexture } from './textures';
 import {
+  AutoBattleMode,
   CharacterCustomization,
   ChatMessage,
   CoreStats,
+  ElementType,
   FloatingDamage,
   GameItem,
   GameSettings,
@@ -37,11 +51,26 @@ import {
   JobClass,
   MapId,
   MinimapBlip,
+  MountId,
+  MvpRankEntry,
+  MvpResultSummary,
   PartyMemberState,
+  PetId,
   QuestProgress,
   SaveState,
 } from './types';
 import { disposeObject3D, VfxManager } from './vfx';
+
+type CharAnimAction =
+  | 'none'
+  | 'slash'
+  | 'slash_alt'
+  | 'bow'
+  | 'rapid_shot'
+  | 'cast'
+  | 'spin'
+  | 'leap_slam'
+  | 'asura';
 
 interface ObstacleCircle {
   x: number;
@@ -54,6 +83,7 @@ interface ActiveMonster {
   templateId: string;
   name: string;
   lv: number;
+  element: ElementType;
   hp: number;
   maxHp: number;
   atk: number;
@@ -161,10 +191,14 @@ export interface EngineCallbacks {
   onHudSync: (snapshot: HudSnapshot) => void;
   onFloatingDamage: (dmg: FloatingDamage) => void;
   onMvpBanner: (winnerName: string, bossName: string) => void;
+  onMvpResult: (summary: MvpResultSummary) => void;
   onChat: (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => void;
   onOpenNpc: (npcId: string) => void;
   onLootItem: (itemId: string, zeny: number) => void;
   onQuestProgress: (type: 'kill_monster' | 'kill_mvp', targetId: string) => void;
+  onTowerFloorCleared?: (floor: number) => void;
+  onTrackMonsterKill?: (templateId: string, isMvp: boolean) => void;
+  onAutoSellJunk?: () => void;
   onSaveRequest: () => void;
 }
 
@@ -181,12 +215,15 @@ export interface HudSnapshot {
   jobLv: number;
   zeny: number;
   statPoints: number;
+  skillPoints: number;
+  lifestealPerHit: number;
   mapId: MapId;
   mvpTimerSec: number;
   mvpAliveName: string | null;
   targetInfo: {
     name: string;
     lv: number;
+    element: ElementType;
     hp: number;
     maxHp: number;
     isMvp: boolean;
@@ -196,6 +233,11 @@ export interface HudSnapshot {
   timeOfDayLabel: string;
   instanceWave: number;
   instanceMaxWaves: number;
+  towerFloor?: number;
+  towerCleared?: boolean;
+  navLabel?: string | null;
+  isMounted?: boolean;
+  inCombat?: boolean;
   partyMembers: PartyMemberState[];
   minimapBlips: MinimapBlip[];
   botEmoticons: { id: string; text: string; x: number; y: number }[];
@@ -203,6 +245,7 @@ export interface HudSnapshot {
   monsterBars: {
     uid: string;
     name: string;
+    element: ElementType;
     hpPct: number;
     isMvp: boolean;
     x: number;
@@ -219,6 +262,7 @@ export interface HudSnapshot {
   mvpBossHud: {
     name: string;
     lv: number;
+    element: ElementType;
     hp: number;
     maxHp: number;
     phase: number;
@@ -243,6 +287,8 @@ export class GameEngine {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private isSoftwareGl: boolean;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
   private vfx: VfxManager;
   private raycaster = new THREE.Raycaster();
   private clock = new THREE.Clock();
@@ -250,6 +296,15 @@ export class GameEngine {
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private rimLight: THREE.DirectionalLight;
+  private skyUniforms: {
+    uTopColor: { value: THREE.Color };
+    uHorizonColor: { value: THREE.Color };
+    uSunDir: { value: THREE.Vector3 };
+    uNightFactor: { value: number };
+  };
+  private skyDome: THREE.Mesh;
+  private sunDisc: THREE.Mesh;
+  private starField: THREE.Points;
 
   private mapGroup = new THREE.Group();
   private entitiesGroup = new THREE.Group();
@@ -268,6 +323,11 @@ export class GameEngine {
   private attackCooldown = 0;
   private swingAnimTimer = 0;
   private castAnimTimer = 0;
+  private playerAnimAction: CharAnimAction = 'none';
+  private playerAnimTimer = 0;
+  private playerAnimDuration = 0.28;
+  private swingComboStep = 0;
+  private camShake = 0;
   private hitComboCounter = 0;
   private dodgeCooldown = 0;
   private dodgeActiveTimer = 0;
@@ -315,15 +375,31 @@ export class GameEngine {
   private timeCycle = 0.35; // 0..1 day-night
   private instanceWave = 0;
   private instanceMaxWaves = 3;
+  private towerClearedFlag = false;
   private hudSyncAccum = 0;
   private saveAccum = 0;
+  private lastLifestealPop = 0;
+  private autoSkillStagger = 0;
+  private autoHealHpCd = 0;
+  private autoHealSpCd = 0;
   private nextDamageId = 1;
+  private damageSideIdx = 0;
   private portalCooldown = 0;
+  private inCombatTimer = 0;
   private aiPartyEnabled = false;
   private roomCode: string | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
   private peerId = `p_${Math.random().toString(36).slice(2, 9)}`;
   private peerSyncAccum = 0;
+
+  private petMesh: THREE.Group | null = null;
+  private petPos = new THREE.Vector3();
+  private currentPetId: PetId = 'none';
+  private mountMesh: THREE.Group | null = null;
+  private currentMountVisual = 'none';
+  private navArrowMesh: THREE.Group;
+  private autoAnchorPos = new THREE.Vector3();
+  private autoPathTarget: { mapId: MapId; x: number; z: number; label: string } | null = null;
 
   private frameId = 0;
   private disposed = false;
@@ -349,49 +425,139 @@ export class GameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.1;
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.toneMappingExposure = 1.15;
+    const initW = container.clientWidth || window.innerWidth;
+    const initH = container.clientHeight || window.innerHeight;
+    this.renderer.setSize(initW, initH);
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2('#7cc4fa', 0.011);
+    this.scene.fog = new THREE.FogExp2('#7cc4fa', 0.0085);
     this.scene.add(this.mapGroup, this.entitiesGroup);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(
-      46,
-      (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
-      0.5,
-      220
+    this.camera = new THREE.PerspectiveCamera(46, initW / initH, 0.5, 280);
+
+    // Procedural Gradient Sky Dome + Sun Halo + Starfield
+    this.skyUniforms = {
+      uTopColor: { value: new THREE.Color('#2563eb') },
+      uHorizonColor: { value: new THREE.Color('#bae6fd') },
+      uSunDir: { value: new THREE.Vector3(0.4, 0.7, 0.4).normalize() },
+      uNightFactor: { value: 0 },
+    };
+    this.skyDome = new THREE.Mesh(
+      new THREE.SphereGeometry(175, 24, 16),
+      new THREE.ShaderMaterial({
+        uniforms: this.skyUniforms,
+        side: THREE.BackSide,
+        depthWrite: false,
+        vertexShader: `
+          varying vec3 vWorldDir;
+          void main() {
+            vWorldDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uTopColor;
+          uniform vec3 uHorizonColor;
+          uniform vec3 uSunDir;
+          uniform float uNightFactor;
+          varying vec3 vWorldDir;
+          void main() {
+            float h = clamp(vWorldDir.y * 1.15, 0.0, 1.0);
+            vec3 sky = mix(uHorizonColor, uTopColor, pow(h, 0.58));
+            float sunDot = max(dot(normalize(vWorldDir), normalize(uSunDir)), 0.0);
+            vec3 sunGlow = mix(vec3(1.0, 0.88, 0.62), vec3(0.75, 0.85, 1.0), uNightFactor);
+            sky += sunGlow * pow(sunDot, 10.0) * 0.35;
+            gl_FragColor = vec4(sky, 1.0);
+          }
+        `,
+      })
     );
+    this.scene.add(this.skyDome);
+
+    this.sunDisc = new THREE.Mesh(
+      new THREE.SphereGeometry(4.8, 16, 12),
+      new THREE.MeshBasicMaterial({ color: '#fef08a', fog: false })
+    );
+    this.scene.add(this.sunDisc);
+
+    const starCount = 260;
+    const starPos = new Float32Array(starCount * 3);
+    for (let i = 0; i < starCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(0.15 + Math.random() * 0.85);
+      const r = 158;
+      starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPos[i * 3 + 1] = r * Math.cos(phi);
+      starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+    this.starField = new THREE.Points(
+      starGeo,
+      new THREE.PointsMaterial({
+        color: '#f8fafc',
+        size: 1.15,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        fog: false,
+      })
+    );
+    this.scene.add(this.starField);
 
     // Balanced 3-Point Lighting Rig (<= 1 shadow caster)
-    this.hemiLight = new THREE.HemisphereLight('#bae6fd', '#3f6212', 0.72);
+    this.hemiLight = new THREE.HemisphereLight('#bae6fd', '#3f6212', 0.8);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight('#fff5db', 1.45);
+    this.sunLight = new THREE.DirectionalLight('#fff5db', 1.55);
     this.sunLight.position.set(28, 42, 24);
-    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.mapSize.set(
+      initialSave.settings.quality === 'high' ? 2048 : 1024,
+      initialSave.settings.quality === 'high' ? 2048 : 1024
+    );
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 110;
-    const d = 38;
+    this.sunLight.shadow.camera.far = 115;
+    const d = 40;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.00045;
     this.sunLight.shadow.normalBias = 0.02;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.rimLight = new THREE.DirectionalLight('#93c5fd', 0.45);
+    this.rimLight = new THREE.DirectionalLight('#93c5fd', 0.55);
     this.rimLight.position.set(-24, 18, -28);
     this.scene.add(this.rimLight);
 
+    // GPU Post-Processing Bloom Pipeline (bypassed on SwiftShader/software WebGL)
+    if (!this.isSoftwareGl) {
+      const composer = new EffectComposer(this.renderer);
+      composer.addPass(new RenderPass(this.scene, this.camera));
+      const bloom = new UnrealBloomPass(
+        new THREE.Vector2(initW, initH),
+        initialSave.settings.quality === 'high' ? 0.34 : 0.22,
+        0.55,
+        0.86
+      );
+      composer.addPass(bloom);
+      composer.addPass(new OutputPass());
+      this.composer = composer;
+      this.bloomPass = bloom;
+    }
+
     this.vfx = new VfxManager(this.scene);
+
+    this.navArrowMesh = buildNavArrowMesh();
+    this.navArrowMesh.visible = false;
+    this.scene.add(this.navArrowMesh);
 
     this.rebuildPlayerMesh();
     this.applyGraphicsQuality(initialSave.settings.quality);
@@ -408,13 +574,29 @@ export class GameEngine {
   public applyGraphicsQuality(quality: GameSettings['quality']): void {
     this.saveState.settings.quality = quality;
     const maxDpr = quality === 'high' ? 2 : quality === 'medium' ? 1.5 : 1;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, maxDpr));
+    const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, maxDpr);
+    this.renderer.setPixelRatio(pr);
+    if (this.composer) {
+      this.composer.setPixelRatio(pr);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.strength = quality === 'high' ? 0.34 : 0.2;
+      this.bloomPass.enabled = quality !== 'low';
+    }
 
     const shadowsOn = !this.isSoftwareGl && quality !== 'low';
     this.renderer.shadowMap.enabled = shadowsOn;
     this.renderer.shadowMap.type =
       quality === 'high' ? THREE.PCFSoftShadowMap : THREE.BasicShadowMap;
     this.sunLight.castShadow = shadowsOn;
+    const desiredShadowSize = quality === 'high' ? 2048 : 1024;
+    if (this.sunLight.shadow.mapSize.x !== desiredShadowSize) {
+      this.sunLight.shadow.mapSize.set(desiredShadowSize, desiredShadowSize);
+      if (this.sunLight.shadow.map) {
+        this.sunLight.shadow.map.dispose();
+        this.sunLight.shadow.map = null;
+      }
+    }
   }
 
   public updateSettings(settings: GameSettings): void {
@@ -434,13 +616,30 @@ export class GameEngine {
   }
 
   public updateSaveState(next: SaveState): void {
+    const prevWeaponRef = this.saveState.inventory.find(
+      (i) => i.id === this.saveState.equippedWeaponId
+    )?.refine;
+    const nextWeaponRef = next.inventory.find(
+      (i) => i.id === next.equippedWeaponId
+    )?.refine;
     const customChanged =
       JSON.stringify(this.saveState.customization) !== JSON.stringify(next.customization) ||
       this.saveState.equippedHeadgearId !== next.equippedHeadgearId ||
-      this.saveState.equippedWeaponId !== next.equippedWeaponId;
+      this.saveState.equippedWingId !== next.equippedWingId ||
+      this.saveState.equippedWeaponId !== next.equippedWeaponId ||
+      prevWeaponRef !== nextWeaponRef ||
+      (this.saveState.jobTier ?? 1) !== (next.jobTier ?? 1) ||
+      (this.saveState.rebirthCount ?? 0) !== (next.rebirthCount ?? 0);
+    const companionChanged =
+      this.saveState.equippedPetId !== next.equippedPetId ||
+      this.saveState.equippedMountId !== next.equippedMountId ||
+      Boolean(this.saveState.isMounted) !== Boolean(next.isMounted);
+
     this.saveState = next;
     if (customChanged) {
       this.rebuildPlayerMesh();
+    } else if (companionChanged) {
+      this.rebuildPetAndMount();
     }
   }
 
@@ -448,22 +647,119 @@ export class GameEngine {
     this.joystickVec.set(x, y);
   }
 
+  public startAutoPath(targetMap: MapId, x = 0, z = 0, label = ''): void {
+    this.autoPathTarget = { mapId: targetMap, x, z, label };
+    this.moveTarget = null;
+    this.targetNpcId = null;
+    this.targetMonsterUid = null;
+    this.callbacks.onChat({
+      sender: 'Navigator',
+      text: `🧭 กำลังนำทางไปยัง ${label || MAPS[targetMap].thaiName}...`,
+      type: 'system',
+    });
+  }
+
+  public clearAutoPath(): void {
+    this.autoPathTarget = null;
+  }
+
+  public moveToWorldPoint(x: number, z: number): void {
+    const b = MAPS[this.saveState.mapId].bounds - 1;
+    const cx = THREE.MathUtils.clamp(x, -b, b);
+    const cz = THREE.MathUtils.clamp(z, -b, b);
+    this.moveTarget = new THREE.Vector3(cx, 0, cz);
+    this.autoPathTarget = null;
+    this.targetMonsterUid = null;
+    this.targetNpcId = null;
+    this.vfx.spawnClickRing(cx, cz);
+  }
+
+  public setAutoBattleMode(mode: AutoBattleMode): void {
+    this.saveState.settings.autoBattleMode = mode;
+    if (mode === 'stay') {
+      this.autoAnchorPos.copy(this.playerPos);
+    }
+  }
+
+  public toggleMount(): void {
+    const mountId = this.saveState.equippedMountId || 'none';
+    if (mountId === 'none') {
+      this.callbacks.onChat({
+        sender: 'Mount',
+        text: 'ยังไม่ได้เลือกสัตว์ขี่ กรุณาซื้อหรือติดตั้งสัตว์ขี่ในเมนู Pets & Mounts',
+        type: 'system',
+      });
+      return;
+    }
+    this.saveState.isMounted = !this.saveState.isMounted;
+    this.rebuildPetAndMount();
+    this.callbacks.onSaveRequest();
+  }
+
   public rebuildPlayerMesh(): void {
     if (this.playerChar) {
       this.entitiesGroup.remove(this.playerChar.root);
       disposeObject3D(this.playerChar.root);
     }
+    this.mountMesh = null;
+    this.currentMountVisual = 'none';
+
     const weapon = this.saveState.inventory.find(
       (i) => i.id === this.saveState.equippedWeaponId
     );
     const custom: CharacterCustomization = {
       ...this.saveState.customization,
       headgear: this.saveState.equippedHeadgearId,
+      wings: this.saveState.equippedWingId ?? 'none',
     };
-    this.playerChar = buildCharacterMesh(custom, weapon?.refine ?? 0);
+    this.playerChar = buildCharacterMesh(
+      custom,
+      weapon?.refine ?? 0,
+      Boolean(weapon?.isGoldenBoss),
+      this.saveState.jobTier ?? 1,
+      this.saveState.rebirthCount ?? 0
+    );
     this.playerChar.root.position.copy(this.playerPos);
     this.playerChar.root.rotation.y = this.playerYaw;
     this.entitiesGroup.add(this.playerChar.root);
+    this.rebuildPetAndMount();
+  }
+
+  private rebuildPetAndMount(): void {
+    const petId: PetId = this.saveState.equippedPetId ?? 'none';
+    if (petId !== this.currentPetId) {
+      if (this.petMesh) {
+        this.scene.remove(this.petMesh);
+        disposeObject3D(this.petMesh);
+        this.petMesh = null;
+      }
+      this.currentPetId = petId;
+      if (petId !== 'none') {
+        this.petMesh = buildPetMesh(petId);
+        this.petPos.set(this.playerPos.x - 1.4, 0, this.playerPos.z + 1.2);
+        this.petMesh.position.copy(this.petPos);
+        this.scene.add(this.petMesh);
+      }
+    }
+
+    const desiredMount =
+      this.saveState.isMounted &&
+      this.saveState.equippedMountId &&
+      this.saveState.equippedMountId !== 'none'
+        ? this.saveState.equippedMountId
+        : 'none';
+    if (desiredMount !== this.currentMountVisual) {
+      if (this.mountMesh && this.playerChar) {
+        this.playerChar.root.remove(this.mountMesh);
+        disposeObject3D(this.mountMesh);
+        this.mountMesh = null;
+      }
+      this.currentMountVisual = desiredMount;
+      if (desiredMount !== 'none' && this.playerChar) {
+        this.mountMesh = buildMountMesh(desiredMount as MountId);
+        this.playerChar.root.add(this.mountMesh);
+      }
+    }
   }
 
   public loadMap(mapId: MapId, spawnX = 0, spawnZ = 0): void {
@@ -929,8 +1225,12 @@ export class GameEngine {
       this.obstacles.push({ x: n.x, z: n.z, radius: 0.7 });
     });
 
-    // Monsters or Dungeon Instance Waves
-    if (mapDef.isInstance) {
+    // Monsters, Endless Tower, or Dungeon Instance Waves
+    this.towerClearedFlag = false;
+    if (mapId === 'endless_tower') {
+      this.instanceWave = 0;
+      this.spawnEndlessTowerFloor(this.saveState.towerFloor || 1);
+    } else if (mapDef.isInstance) {
       this.instanceWave = 1;
       this.instanceMaxWaves = 3;
       this.spawnInstanceWave(mapId, 1);
@@ -945,8 +1245,20 @@ export class GameEngine {
 
     // Player spawn
     this.playerPos.set(spawnX, 0, spawnZ);
+    this.autoAnchorPos.copy(this.playerPos);
     this.playerChar.root.position.copy(this.playerPos);
     this.camLookAt.copy(this.playerPos);
+    if (this.petMesh) {
+      this.petPos.set(spawnX - 1.4, 0, spawnZ + 1.2);
+      this.petMesh.position.copy(this.petPos);
+    }
+    if (
+      this.autoPathTarget &&
+      this.autoPathTarget.mapId === mapId &&
+      Math.hypot(this.autoPathTarget.x, this.autoPathTarget.z) < 0.5
+    ) {
+      this.autoPathTarget = null;
+    }
 
     this.rebuildBots();
     this.rebuildAiAllies();
@@ -956,6 +1268,7 @@ export class GameEngine {
       text: `เดินทางมาถึง ${mapDef.thaiName} (${mapDef.levelRange})`,
       type: 'system',
     });
+    this.hudSyncAccum = 1;
   }
 
   private spawnPerimeterTrees(bounds: number, count: number, blossom: boolean): void {
@@ -1064,6 +1377,80 @@ export class GameEngine {
     }
   }
 
+  private spawnEndlessTowerFloor(floor: number): void {
+    const f = Math.max(1, Math.min(100, floor));
+    this.towerClearedFlag = false;
+    const isBossFloor = f % 5 === 0;
+    const pool =
+      f <= 15
+        ? ['poring', 'lunatic', 'fabre']
+        : f <= 35
+          ? ['spore', 'elder_willow', 'wolf']
+          : ['skeleton', 'whisper', 'abysmal_knight'];
+
+    const hpMul = 1 + (f - 1) * 0.22;
+    const atkMul = 1 + (f - 1) * 0.11;
+    const rewardMul = 1 + (f - 1) * 0.16;
+
+    const applyTowerScale = (mob: ActiveMonster) => {
+      mob.lv = Math.max(mob.lv, 10 + f * 2);
+      mob.maxHp = Math.round(mob.maxHp * (mob.isMvp ? 0.65 + f * 0.08 : hpMul));
+      mob.hp = mob.maxHp;
+      mob.atk = Math.round(mob.atk * atkMul);
+      mob.exp = Math.round(mob.exp * rewardMul);
+      mob.jobExp = Math.round(mob.jobExp * rewardMul);
+      mob.zenyMin = Math.round(mob.zenyMin * rewardMul);
+      mob.zenyMax = Math.round(mob.zenyMax * rewardMul);
+    };
+
+    if (isBossFloor) {
+      const bossId = f % 15 === 0 ? 'baphomet' : f % 10 === 0 ? 'eddga' : 'king_poring';
+      const boss = this.spawnMonster(bossId, 8);
+      applyTowerScale(boss);
+      for (let i = 0; i < 3; i++) {
+        const g = this.spawnMonster(pool[i % pool.length], 14);
+        applyTowerScale(g);
+      }
+      soundEngine.playMvpSpawn();
+      this.callbacks.onChat({
+        sender: 'Endless Tower',
+        text: `🔥 หอคอยชั้นที่ ${f}/100 (ชั้นบอส MVP!) ${MONSTERS[bossId].name} ปรากฏตัวแล้ว!`,
+        type: 'mvp',
+      });
+    } else {
+      const count = 5 + Math.min(4, Math.floor(f / 20));
+      for (let i = 0; i < count; i++) {
+        const mob = this.spawnMonster(pool[i % pool.length], 16);
+        applyTowerScale(mob);
+      }
+      this.callbacks.onChat({
+        sender: 'Endless Tower',
+        text: `🏰 หอคอยชั้นที่ ${f}/100 เริ่มต้นขึ้น! กำจัดศัตรูให้หมดเพื่อขึ้นชั้นถัดไป`,
+        type: 'system',
+      });
+    }
+  }
+
+  public nextTowerFloor(): void {
+    if (this.saveState.mapId !== 'endless_tower') return;
+    this.monsters.forEach((m) => {
+      this.entitiesGroup.remove(m.mesh);
+      disposeObject3D(m.mesh);
+    });
+    this.monsters = [];
+    this.pendingBossSkills = [];
+    this.targetMonsterUid = null;
+
+    const nextFloor = Math.min(100, (this.saveState.towerFloor || 1) + 1);
+    this.saveState.towerFloor = nextFloor;
+    this.saveState.bestTowerFloor = Math.max(this.saveState.bestTowerFloor || 1, nextFloor);
+    const d = this.getDerived();
+    this.saveState.hp = Math.min(d.maxHp, this.saveState.hp + Math.round(d.maxHp * 0.35));
+    this.saveState.sp = Math.min(d.maxSp, this.saveState.sp + Math.round(d.maxSp * 0.35));
+    this.spawnEndlessTowerFloor(nextFloor);
+    this.callbacks.onSaveRequest();
+  }
+
   private spawnMonster(templateId: string, range: number): ActiveMonster {
     const tpl = MONSTERS[templateId];
     const angle = Math.random() * Math.PI * 2;
@@ -1077,18 +1464,23 @@ export class GameEngine {
     mesh.userData.monsterUid = uid;
     this.entitiesGroup.add(mesh);
 
+    const lvScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.25 : 1;
+    const rewardScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.12 : 1;
+    const scaledMaxHp = Math.round(tpl.maxHp * lvScale);
+
     const mob: ActiveMonster = {
       uid,
       templateId,
       name: tpl.name,
-      lv: tpl.lv,
-      hp: tpl.maxHp,
-      maxHp: tpl.maxHp,
+      lv: tpl.isMvp ? Math.max(tpl.lv, this.saveState.baseLv + 5) : tpl.lv,
+      element: tpl.element,
+      hp: scaledMaxHp,
+      maxHp: scaledMaxHp,
       atk: tpl.atk,
-      exp: tpl.exp,
-      jobExp: tpl.jobExp,
-      zenyMin: tpl.zenyMin,
-      zenyMax: tpl.zenyMax,
+      exp: Math.round(tpl.exp * rewardScale),
+      jobExp: Math.round(tpl.jobExp * rewardScale),
+      zenyMin: Math.round(tpl.zenyMin * rewardScale),
+      zenyMax: Math.round(tpl.zenyMax * rewardScale),
       speed: tpl.speed,
       isMvp: tpl.isMvp,
       aggressive: tpl.aggressive,
@@ -1136,7 +1528,7 @@ export class GameEngine {
     });
     this.bots = [];
     const count = Math.max(0, Math.min(15, this.saveState.settings.botCount));
-    const jobs: JobClass[] = ['swordsman', 'mage', 'priest'];
+    const jobs: JobClass[] = ['swordsman', 'archer', 'mage', 'priest'];
     const hairs = ['#f4c842', '#dc2626', '#2563eb', '#f472b6', '#e2e8f0', '#10b981'];
     const outfits = ['#1d4ed8', '#b91c1c', '#047857', '#6d28d9', '#b45309'];
     const headgears: HeadgearId[] = ['poring_hat', 'cat_ears', 'ribbon', 'crown', 'angel_halo', 'none'];
@@ -1193,20 +1585,23 @@ export class GameEngine {
     this.aiAllies = [];
     if (!this.aiPartyEnabled) return;
 
-    const allJobs: JobClass[] = ['swordsman', 'mage', 'priest'];
-    const partnerJobs = allJobs.filter((j) => j !== this.saveState.customization.job);
+    const allJobs: JobClass[] = ['swordsman', 'archer', 'mage', 'priest'];
+    const partnerJobs = allJobs.filter((j) => j !== this.saveState.customization.job).slice(0, 2);
     const namesByJob: Record<JobClass, string> = {
       swordsman: 'Sir Leon (AI)',
+      archer: 'Sylph (AI)',
       mage: 'Aria (AI)',
       priest: 'Sister Elly (AI)',
     };
     const outfits: Record<JobClass, string> = {
       swordsman: '#b91c1c',
+      archer: '#047857',
       mage: '#1d4ed8',
       priest: '#b45309',
     };
     const headgears: Record<JobClass, HeadgearId> = {
       swordsman: 'devil_horns',
+      archer: 'cat_ears',
       mage: 'ribbon',
       priest: 'angel_halo',
     };
@@ -1215,8 +1610,15 @@ export class GameEngine {
       const char = buildCharacterMesh({
         name: namesByJob[job],
         job,
-        hairStyle: job === 'swordsman' ? 'spiky' : 'long',
-        hairColor: job === 'swordsman' ? '#dc2626' : job === 'mage' ? '#2563eb' : '#f4c842',
+        hairStyle: job === 'swordsman' ? 'spiky' : job === 'archer' ? 'twintail' : 'long',
+        hairColor:
+          job === 'swordsman'
+            ? '#dc2626'
+            : job === 'archer'
+              ? '#10b981'
+              : job === 'mage'
+                ? '#2563eb'
+                : '#f4c842',
         outfitColor: outfits[job],
         skinTone: '#fde2cf',
         headgear: headgears[job],
@@ -1337,18 +1739,51 @@ export class GameEngine {
       this.saveState.inventory,
       this.saveState.equippedWeaponId,
       this.saveState.equippedHeadgearId,
-      this.blessingTimer > 0
+      this.blessingTimer > 0,
+      this.saveState.equippedCardIds || [],
+      {
+        jobTier: this.saveState.jobTier ?? 1,
+        rebirthCount: this.saveState.rebirthCount ?? 0,
+        equippedWingId: this.saveState.equippedWingId ?? 'none',
+        equippedPetId: this.saveState.equippedPetId ?? 'none',
+        isMounted: Boolean(this.saveState.isMounted),
+        inCombat: this.inCombatTimer > 0,
+        weaponCardSlots: this.saveState.weaponCardSlots || [],
+        armorCardSlots: this.saveState.armorCardSlots || [],
+        handbook: this.saveState.handbook,
+      }
     );
   }
 
   public triggerBasicAttack(): void {
     soundEngine.unlock();
-    const target = this.findAttackTarget(14);
+    this.inCombatTimer = 5.0;
+    const target = this.findAttackTarget(18);
     if (!target) {
-      // Swing in place for responsiveness
-      this.swingAnimTimer = 0.25;
-      this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, false);
-      soundEngine.playSlash();
+      const job = this.saveState.customization.job;
+      const aimPos = new THREE.Vector3(
+        this.playerPos.x + Math.sin(this.playerYaw) * 9,
+        0,
+        this.playerPos.z + Math.cos(this.playerYaw) * 9
+      );
+      if (job === 'archer') {
+        const elCol = ELEMENT_INFO[this.saveState.activeArrowElement || 'neutral'].color;
+        this.swingAnimTimer = 0.16;
+        this.vfx.spawnArrowProjectile(this.playerPos, aimPos, false, 1, elCol);
+        soundEngine.playSlash();
+      } else if (job === 'mage') {
+        this.castAnimTimer = 0.25;
+        this.vfx.spawnMageFireball(this.playerPos, aimPos, false);
+        soundEngine.playFireMagic();
+      } else if (job === 'priest') {
+        this.castAnimTimer = 0.25;
+        this.vfx.spawnHolyLight(aimPos);
+        soundEngine.playHeal();
+      } else {
+        this.swingAnimTimer = 0.25;
+        this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, false);
+        soundEngine.playSlash();
+      }
       return;
     }
     this.targetMonsterUid = target.uid;
@@ -1384,6 +1819,7 @@ export class GameEngine {
 
     this.playerYaw = Math.atan2(this.dodgeDirX, this.dodgeDirZ);
     this.moveTarget = null;
+    this.autoPathTarget = null;
     this.dodgeCooldown = 2.0;
     this.dodgeActiveTimer = 0.24;
     this.dodgeIFrameTimer = 0.55;
@@ -1397,6 +1833,16 @@ export class GameEngine {
     const skill = skills[hotkeyIndex - 1];
     if (!skill) return;
 
+    const tier = this.saveState.jobTier ?? 1;
+    if (skill.requiredTier && tier < skill.requiredTier) {
+      this.callbacks.onChat({
+        sender: 'Class',
+        text: `สกิล ${skill.name} ต้องเปลี่ยนอาชีพขั้นที่ ${skill.requiredTier} ก่อนจึงจะใช้งานได้!`,
+        type: 'system',
+      });
+      return;
+    }
+
     const cd = this.skillCooldowns[skill.id] || 0;
     if (cd > 0) return;
     if (this.saveState.sp < skill.spCost) {
@@ -1408,32 +1854,36 @@ export class GameEngine {
       return;
     }
 
+    this.inCombatTimer = 5.0;
     const derived = this.getDerived();
+    const skLevel = Math.min(10, Math.max(1, this.saveState.skillLevels?.[skill.id] ?? 1));
+    const skillPowerMul = 1 + (skLevel - 1) * 0.16;
     this.saveState.sp -= skill.spCost;
-    this.skillCooldowns[skill.id] = skill.cooldown;
+    this.skillCooldowns[skill.id] = Math.max(0.5, skill.cooldown * (1 - derived.cooldownReduction));
     this.castAnimTimer = 0.35;
 
     if (skill.isHeal) {
-      const healAmount = Math.round(derived.matk * skill.multiplier + 250);
+      const healAmount = Math.round((derived.matk * skill.multiplier + 250) * skillPowerMul);
       this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + healAmount);
       this.vfx.spawnHealPillar(this.playerPos);
-      this.emitFloatingNumber(this.playerPos, healAmount, false, true, 'HEAL!');
+      this.emitFloatingNumber(this.playerPos, healAmount, false, true, `HEAL Lv.${skLevel}`);
       this.aiAllies.forEach((ally) => {
         ally.hp = Math.min(ally.maxHp, ally.hp + healAmount);
-        this.vfx.spawnHealPillar(ally.char.root.position);
+        this.vfx.spawnHealPillar(ally.char.root.position, 0.5);
       });
       soundEngine.playHeal();
       return;
     }
 
     if (skill.isBuff) {
-      this.blessingTimer = 20;
+      const dur = 20 + (skLevel - 1) * 2;
+      this.blessingTimer = dur;
       this.vfx.spawnBlessingAura(this.playerPos);
-      this.aiAllies.forEach((ally) => this.vfx.spawnBlessingAura(ally.char.root.position));
+      this.aiAllies.forEach((ally) => this.vfx.spawnBlessingAura(ally.char.root.position, 0.5));
       soundEngine.playHeal();
       this.callbacks.onChat({
         sender: 'Skill',
-        text: 'ใช้ Blessing! พลังโจมตีและความเร็วเพิ่มขึ้น 20 วินาที',
+        text: `ใช้ Blessing Lv.${skLevel}! พลังโจมตีและความเร็วเพิ่มขึ้น ${dur} วินาที`,
         type: 'combat',
       });
       return;
@@ -1454,33 +1904,136 @@ export class GameEngine {
       );
     }
 
-    // Spawn Skill Visuals
+    const job = this.saveState.customization.job;
+    const effectiveElement: ElementType =
+      job === 'archer' && this.saveState.activeArrowElement && this.saveState.activeArrowElement !== 'neutral'
+        ? this.saveState.activeArrowElement
+        : skill.element;
+    const arrowCol = ELEMENT_INFO[effectiveElement].color;
+
+    // Spawn Skill Visuals, Animations, Camera Shake & Punchy Audio
     if (skill.id === 'bash') {
+      this.startPlayerAnim('slash', 0.32);
       this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, true, '#f97316');
       soundEngine.playCrit();
+      this.camShake = Math.max(this.camShake, 0.16);
     } else if (skill.id === 'magnum_break') {
+      this.startPlayerAnim('spin', 0.44);
       this.vfx.spawnMagnumBreak(this.playerPos);
+      this.vfx.spawnWeaponTrailRing(this.playerPos, this.playerYaw, '#f97316', 3.4);
       center.copy(this.playerPos);
-      soundEngine.playFireMagic();
+      soundEngine.playHeavySkill('fire');
+      this.camShake = Math.max(this.camShake, 0.3);
     } else if (skill.id === 'sonic_blow') {
+      this.startPlayerAnim('spin', 0.48);
+      this.vfx.spawnWeaponTrailRing(this.playerPos, this.playerYaw, '#fbbf24', 2.6);
       for (let h = 0; h < 3; h++) {
         setTimeout(() => {
           if (!this.disposed) this.vfx.spawnSlashArc(this.playerPos, this.playerYaw + (h - 1) * 0.4, true);
         }, h * 80);
       }
-      soundEngine.playCrit();
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.24);
+    } else if (skill.id === 'bowling_bash') {
+      this.startPlayerAnim('spin', 0.46);
+      this.vfx.spawnWeaponTrailRing(this.playerPos, this.playerYaw, '#fb7185', 3.2);
+      this.vfx.spawnMagnumBreak(center);
+      this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, true, '#fb7185');
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.32);
+    } else if (skill.id === 'spiral_pierce') {
+      this.startPlayerAnim('leap_slam', 0.54);
+      this.vfx.spawnWeaponTrailRing(this.playerPos, this.playerYaw, '#fde047', 2.8);
+      this.vfx.spawnAsuraImpact(center, '#fde047');
+      for (let h = 0; h < 3; h++) {
+        setTimeout(() => {
+          if (!this.disposed) this.vfx.spawnSlashArc(this.playerPos, this.playerYaw + (h - 1) * 0.35, true, '#fde047');
+        }, h * 75);
+      }
+      soundEngine.playAsuraSmash();
+      this.camShake = Math.max(this.camShake, 0.38);
+    } else if (skill.id === 'double_strafe') {
+      this.startPlayerAnim('rapid_shot', 0.34);
+      this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1, arrowCol);
+      soundEngine.playBowShot(true);
+      setTimeout(() => {
+        if (!this.disposed) {
+          this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1, arrowCol);
+          soundEngine.playBowShot(true);
+        }
+      }, 95);
+      this.camShake = Math.max(this.camShake, 0.12);
+    } else if (skill.id === 'arrow_shower') {
+      this.startPlayerAnim('bow', 0.38);
+      this.vfx.spawnArrowShower(center, skill.aoeRadius);
+      soundEngine.playBowShot(true);
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.2);
+    } else if (skill.id === 'arrow_storm') {
+      this.startPlayerAnim('rapid_shot', 0.52);
+      this.vfx.spawnArrowShower(center, skill.aoeRadius);
+      soundEngine.playHeavySkill('lightning');
+      for (let h = 0; h < 4; h++) {
+        setTimeout(() => {
+          if (!this.disposed) {
+            this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1, arrowCol);
+            soundEngine.playBowShot(true);
+          }
+        }, h * 85);
+      }
+      this.camShake = Math.max(this.camShake, 0.26);
+    } else if (skill.id === 'blitz_beat') {
+      this.startPlayerAnim('bow', 0.38);
+      this.vfx.spawnLightningStorm(center, skill.aoeRadius, '#4ade80');
+      soundEngine.playHeavySkill('lightning');
+      this.camShake = Math.max(this.camShake, 0.22);
+    } else if (skill.id === 'sharp_shooting') {
+      this.startPlayerAnim('leap_slam', 0.44);
+      this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1, '#fef08a');
+      this.vfx.spawnAsuraImpact(center, '#fef08a');
+      soundEngine.playBowShot(true);
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.34);
     } else if (skill.id === 'fire_bolt') {
-      this.vfx.spawnFireBolt(center);
+      this.startPlayerAnim('cast', 0.38);
+      this.vfx.spawnMageFireball(this.playerPos, center, true);
       soundEngine.playFireMagic();
+      this.camShake = Math.max(this.camShake, 0.16);
     } else if (skill.id === 'storm_gust') {
+      this.startPlayerAnim('cast', 0.48);
       this.vfx.spawnStormGust(center, skill.aoeRadius);
-      soundEngine.playIceMagic();
+      soundEngine.playHeavySkill('ice');
+      this.camShake = Math.max(this.camShake, 0.26);
     } else if (skill.id === 'meteor_storm') {
+      this.startPlayerAnim('leap_slam', 0.56);
       this.vfx.spawnMeteorStorm(center, skill.aoeRadius);
-      soundEngine.playFireMagic();
+      soundEngine.playHeavySkill('fire');
+      this.camShake = Math.max(this.camShake, 0.36);
+    } else if (skill.id === 'lord_vermilion') {
+      this.startPlayerAnim('leap_slam', 0.54);
+      this.vfx.spawnLightningStorm(center, skill.aoeRadius, '#a3e635');
+      soundEngine.playHeavySkill('lightning');
+      this.camShake = Math.max(this.camShake, 0.34);
+    } else if (skill.id === 'gravity_field') {
+      this.startPlayerAnim('leap_slam', 0.56);
+      this.vfx.spawnGravityField(center, skill.aoeRadius, '#e879f9');
+      soundEngine.playHeavySkill('dark');
+      this.camShake = Math.max(this.camShake, 0.36);
     } else if (skill.id === 'holy_light') {
+      this.startPlayerAnim('cast', 0.36);
       this.vfx.spawnHolyLight(center);
-      soundEngine.playHeal();
+      soundEngine.playHeavySkill('holy');
+    } else if (skill.id === 'magnus_exorcismus') {
+      this.startPlayerAnim('leap_slam', 0.52);
+      this.vfx.spawnLightningStorm(center, skill.aoeRadius, '#fde047');
+      this.vfx.spawnHolyLight(center);
+      soundEngine.playHeavySkill('holy');
+      this.camShake = Math.max(this.camShake, 0.28);
+    } else if (skill.id === 'asura_strike') {
+      this.startPlayerAnim('asura', 0.62);
+      this.vfx.spawnAsuraImpact(center, '#f59e0b');
+      soundEngine.playAsuraSmash();
+      this.camShake = Math.max(this.camShake, 0.55);
     }
 
     // Apply Skill Damage (Single or AoE)
@@ -1493,26 +2046,73 @@ export class GameEngine {
           ? [target]
           : [];
 
-    victims.forEach((m) => {
+    victims.forEach((m, vIdx) => {
       for (let h = 0; h < skill.hits; h++) {
         const delay = h * 110;
         setTimeout(() => {
           if (this.disposed || m.dead) return;
-          const isMagic = this.saveState.customization.job !== 'swordsman';
-          const baseStat = isMagic ? derived.matk : derived.atk;
+          const isMagic = job === 'mage' || (job === 'priest' && skill.id !== 'asura_strike');
+          const baseStat =
+            skill.id === 'asura_strike'
+              ? derived.atk + derived.matk * 0.8
+              : isMagic
+                ? derived.matk
+                : derived.atk;
           const forceCrit =
-            this.saveState.customization.job === 'swordsman' || Math.random() * 100 < derived.critRate;
-          let dmg = Math.round(baseStat * skill.multiplier * (0.92 + Math.random() * 0.16));
+            job === 'swordsman' ||
+            skill.id === 'sharp_shooting' ||
+            skill.id === 'asura_strike' ||
+            Math.random() * 100 < derived.critRate;
+          let dmg = Math.round(
+            baseStat * skill.multiplier * skillPowerMul * (0.92 + Math.random() * 0.16)
+          );
           if (forceCrit) {
-            dmg = Math.round(dmg * 1.75);
-            if (derived.critFloor > 0) {
-              dmg = Math.max(derived.critFloor, dmg);
-            }
+            const critMult = 1.75 * (1 + derived.critDamageBonus);
+            dmg = Math.round(dmg * critMult);
           }
-          this.damageMonster(m, dmg, forceCrit, this.saveState.customization.name, skill.name);
+          const { mult: elMult, isAdvantage } = getElementMultiplier(effectiveElement, m.element);
+          dmg = Math.round(dmg * elMult);
+          if (m.isMvp && derived.bossDamageBonus > 0) {
+            dmg = Math.round(dmg * (1 + derived.bossDamageBonus));
+          }
+          if (derived.spOnHit > 0) {
+            this.saveState.sp = Math.min(derived.maxSp, this.saveState.sp + derived.spOnHit);
+          }
+          if (vIdx < 2) {
+            soundEngine.playHitImpact(forceCrit, isMagic);
+          }
+          this.vfx.spawnHitBurst(m.mesh.position, forceCrit, ELEMENT_INFO[effectiveElement].color);
+          this.applyLifesteal(derived, forceCrit ? 1.25 : 0.9);
+          this.damageMonster(
+            m,
+            dmg,
+            forceCrit,
+            this.saveState.customization.name,
+            `${skill.name} Lv.${skLevel}`,
+            isMagic,
+            isAdvantage
+          );
         }, delay);
       }
     });
+  }
+
+  private startPlayerAnim(action: CharAnimAction, duration: number): void {
+    this.playerAnimAction = action;
+    this.playerAnimDuration = duration;
+    this.playerAnimTimer = duration;
+  }
+
+  private applyLifesteal(derived: ReturnType<typeof computeDerivedStats>, mult = 1): void {
+    const heal = Math.max(6, Math.round(derived.lifestealPerHit * mult));
+    const prevHp = this.saveState.hp;
+    this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + heal);
+    const gained = Math.round(this.saveState.hp - prevHp);
+    const now = performance.now();
+    if (gained > 0 && now - this.lastLifestealPop > 750) {
+      this.lastLifestealPop = now;
+      this.emitFloatingNumber(this.playerPos, gained, false, true);
+    }
   }
 
   private findAttackTarget(maxRange: number): ActiveMonster | null {
@@ -1540,7 +2140,8 @@ export class GameEngine {
     amount: number,
     isCrit: boolean,
     isHeal: boolean,
-    skillLabel?: string
+    skillLabel?: string,
+    isElementAdv = false
   ): void {
     _proj.set(worldPos.x, worldPos.y + 1.9, worldPos.z);
     _proj.project(this.camera);
@@ -1549,13 +2150,18 @@ export class GameEngine {
     const sx = ((_proj.x + 1) / 2) * rect.width;
     const sy = ((-_proj.y + 1) / 2) * rect.height;
     this.hitComboCounter = (this.hitComboCounter + 1) % 4;
+    const lanes = [-52, 52, -26, 26, 0];
+    const laneX = lanes[this.damageSideIdx % lanes.length];
+    this.damageSideIdx = (this.damageSideIdx + 1) % lanes.length;
+
     this.callbacks.onFloatingDamage({
       id: this.nextDamageId++,
-      x: sx + (Math.random() - 0.5) * 28,
-      y: sy - this.hitComboCounter * 16,
+      x: sx + laneX + (Math.random() - 0.5) * 8,
+      y: sy - this.hitComboCounter * 18,
       amount,
       isCrit,
       isHeal,
+      isElementAdv,
       skillLabel,
       offsetIndex: this.hitComboCounter,
     });
@@ -1566,30 +2172,82 @@ export class GameEngine {
     dmg: number,
     isCrit: boolean,
     attackerName: string,
-    skillLabel?: string
+    skillLabel?: string,
+    isMagicHit = false,
+    isElementAdv = false
   ): void {
     if (m.dead) return;
+    const derived = this.getDerived();
+    const isPlayerHit = attackerName === this.saveState.customization.name;
     let finalDmg = dmg;
     if (m.isMvp) {
-      const isPlayerCritFloor =
-        attackerName === this.saveState.customization.name &&
-        isCrit &&
-        this.saveState.customization.job === 'swordsman';
-      const armorMul = m.phase === 2 ? 0.66 : 0.78;
+      const baseArmorMul = m.phase === 2 ? 0.8 : 0.88;
+      const armorMul =
+        isPlayerHit && isMagicHit && derived.magicPen > 0
+          ? baseArmorMul + (1 - baseArmorMul) * derived.magicPen + derived.magicPen * 0.28
+          : baseArmorMul;
       finalDmg = Math.max(25, Math.round(dmg * armorMul));
-      if (isPlayerCritFloor) {
-        finalDmg = Math.max(1500, finalDmg);
-      }
+    } else if (isPlayerHit && isMagicHit && derived.magicPen > 0) {
+      finalDmg = Math.round(dmg * (1 + derived.magicPen * 0.28));
     }
     m.hp = Math.max(0, m.hp - finalDmg);
-    m.hitFlash = 0.14;
+    m.hitFlash = 0.16;
     m.damageContributors[attackerName] = (m.damageContributors[attackerName] || 0) + finalDmg;
 
-    this.emitFloatingNumber(m.mesh.position, finalDmg, isCrit, false, skillLabel);
+    this.emitFloatingNumber(m.mesh.position, finalDmg, isCrit, false, skillLabel, isElementAdv);
 
     if (m.hp <= 0) {
       this.handleMonsterDeath(m);
     }
+  }
+
+  private rollMvpRankReward(rank: number): { itemId?: string; zeny: number; name: string; isGoldenBoss: boolean } {
+    // 1% - 2% rare jackpot chance for Golden Boss Weapons / MVP Cards / Crown in Top 1-5 Reward Box
+    const rareChance = rank === 1 ? 0.02 : rank <= 3 ? 0.015 : 0.01;
+    const isRareHit = Math.random() < rareChance;
+
+    const rareRank1Pool = [
+      'golden_excalibur',
+      'golden_windbow',
+      'golden_staff',
+      'golden_scepter',
+      'baphomet_card',
+      'eddga_card',
+      'poring_card',
+      'abysmal_card',
+      'crown_item',
+    ];
+    const rareRank25Pool = [
+      'golden_excalibur',
+      'golden_windbow',
+      'golden_staff',
+      'golden_scepter',
+      'eddga_card',
+      'poring_card',
+      'executioner_blade',
+      'rudra_bow',
+      'lich_bone_wand',
+      'devil_horns_item',
+      'poring_hat_item',
+    ];
+    const standardPool =
+      rank === 1
+        ? ['oridecon', 'elunium', 'yggdrasil_berry']
+        : rank <= 3
+          ? ['oridecon', 'elunium', 'yggdrasil_berry', 'blue_potion']
+          : ['orange_potion', 'blue_potion', 'yggdrasil_berry', 'oridecon'];
+
+    const pool = isRareHit ? (rank === 1 ? rareRank1Pool : rareRank25Pool) : standardPool;
+    const itemId = pool[Math.floor(Math.random() * pool.length)];
+    const tpl = ITEM_CATALOG[itemId];
+    const zenyBase = rank === 1 ? 3200 : rank <= 3 ? 1800 : 950;
+    const zeny = zenyBase + Math.round(Math.random() * (rank === 1 ? 1500 : 850));
+    return {
+      itemId,
+      zeny,
+      name: tpl ? tpl.thaiName : `${zeny} Zeny`,
+      isGoldenBoss: Boolean(tpl?.isGoldenBoss),
+    };
   }
 
   private handleMonsterDeath(m: ActiveMonster): void {
@@ -1600,10 +2258,73 @@ export class GameEngine {
       this.targetMonsterUid = null;
     }
 
-    // EXP & Job EXP (shared boost when in party)
     const partyBonus = 1 + this.aiAllies.length * 0.12;
     this.grantExp(Math.round(m.exp * partyBonus), Math.round(m.jobExp * partyBonus));
     this.callbacks.onQuestProgress('kill_monster', m.templateId);
+    this.callbacks.onTrackMonsterKill?.(m.templateId, m.isMvp);
+
+    // Instant Auto-Loot: Zeny + Drops go straight to player inventory without walking!
+    const zenyDrop = Math.round(m.zenyMin + Math.random() * (m.zenyMax - m.zenyMin));
+    if (zenyDrop > 0) {
+      this.saveState.zeny += zenyDrop;
+      this.callbacks.onLootItem('', zenyDrop);
+      this.vfx.spawnInstantLootSparkle(m.mesh.position, this.playerPos, 'common');
+    }
+
+    const tpl = MONSTERS[m.templateId];
+    const isTower = this.saveState.mapId === 'endless_tower';
+    const towerBonusMul = isTower ? 1.55 : 1.0;
+    let gotAnyLoot = zenyDrop > 0;
+    tpl.drops.forEach((d) => {
+      const droppedTpl = ITEM_CATALOG[d.itemId];
+      const isBossRareDrop =
+        m.isMvp &&
+        Boolean(
+          droppedTpl &&
+            (droppedTpl.isGoldenBoss ||
+              droppedTpl.category === 'card' ||
+              droppedTpl.rarity === 'mvp' ||
+              droppedTpl.category === 'headgear')
+        );
+      // MVP rare items roll once at 1-2% (with slight tower cap so rates remain truly rare)
+      const effectiveChance = isBossRareDrop
+        ? Math.min(0.025, d.chance * (isTower ? 1.25 : 1.0))
+        : d.chance * towerBonusMul;
+
+      if (Math.random() <= effectiveChance) {
+        gotAnyLoot = true;
+        this.callbacks.onLootItem(d.itemId, 0);
+        if (droppedTpl?.category === 'card') {
+          this.vfx.spawnCardDropGlow(m.mesh.position, droppedTpl.rarity === 'mvp');
+          this.callbacks.onChat({
+            sender: 'CARD DROP!',
+            text: `🃏 ดรอปการ์ดแรร์: ${droppedTpl.thaiName} เข้ากระเป๋าทันที!`,
+            type: 'mvp',
+          });
+        } else {
+          this.vfx.spawnInstantLootSparkle(
+            m.mesh.position,
+            this.playerPos,
+            droppedTpl?.rarity ?? 'common'
+          );
+        }
+      }
+    });
+
+    // Bonus Tower Oridecon / Elunium drop
+    if (isTower && Math.random() < 0.35) {
+      const oreId = Math.random() < 0.5 ? 'oridecon' : 'elunium';
+      this.callbacks.onLootItem(oreId, 0);
+      this.vfx.spawnInstantLootSparkle(m.mesh.position, this.playerPos, 'rare');
+      gotAnyLoot = true;
+    }
+
+    if (gotAnyLoot) {
+      soundEngine.playLoot();
+    }
+    if (this.saveState.settings.autoSellJunk) {
+      this.callbacks.onAutoSellJunk?.();
+    }
 
     if (m.isMvp) {
       this.callbacks.onQuestProgress('kill_mvp', 'any_mvp');
@@ -1611,55 +2332,96 @@ export class GameEngine {
       this.vfx.spawnMvpExplosion(m.mesh.position);
       soundEngine.playMvpVictory();
 
-      // Determine top damage contributor for MVP banner
-      let topName = this.saveState.customization.name;
-      let topDmg = -1;
-      for (const [name, total] of Object.entries(m.damageContributors)) {
-        if (total > topDmg) {
-          topDmg = total;
-          topName = name;
+      const sorted = Object.entries(m.damageContributors).sort((a, b) => b[1] - a[1]);
+      const totalDamage = Math.max(
+        1,
+        sorted.reduce((sum, [, d]) => sum + d, 0)
+      );
+      const topName = sorted[0]?.[0] || this.saveState.customization.name;
+      const playerName = this.saveState.customization.name;
+
+      let playerRank: number | null = null;
+      let playerRewardText: string | null = null;
+
+      const rankings: MvpRankEntry[] = sorted.slice(0, 5).map(([name, damage], idx) => {
+        const rank = idx + 1;
+        const rolled = this.rollMvpRankReward(rank);
+        const isPlayer = name === playerName;
+        if (isPlayer) {
+          playerRank = rank;
+          playerRewardText = `${rolled.name} + ${rolled.zeny.toLocaleString()} Zeny`;
+          this.saveState.zeny += rolled.zeny;
+          this.callbacks.onLootItem('', rolled.zeny);
+          if (rolled.itemId) {
+            this.callbacks.onLootItem(rolled.itemId, 0);
+            const rTpl = ITEM_CATALOG[rolled.itemId];
+            if (rTpl?.category === 'card') {
+              this.vfx.spawnCardDropGlow(m.mesh.position, true);
+            } else {
+              this.vfx.spawnInstantLootSparkle(m.mesh.position, this.playerPos, 'mvp');
+            }
+          }
         }
-      }
+        return {
+          rank,
+          name,
+          damage,
+          damagePct: (damage / totalDamage) * 100,
+          isPlayer,
+          rewardName: rolled.name,
+          rewardZeny: rolled.zeny,
+          rewardItemId: rolled.itemId,
+          isGoldenBoss: rolled.isGoldenBoss,
+        };
+      });
+
       this.callbacks.onMvpBanner(topName, m.name);
+      this.callbacks.onMvpResult({
+        bossName: m.name,
+        mvpWinnerName: topName,
+        totalDamage,
+        rankings,
+        playerRank,
+        playerRewardText,
+      });
       this.callbacks.onChat({
         sender: 'MVP',
-        text: `🏆 ${topName} เป็น MVP ผู้ทำดาเมจสูงสุดในการปราบ ${m.name}! ไอเทมตกเต็มพื้น!`,
+        text: `🏆 ${topName} เป็น MVP ผู้ทำดาเมจสูงสุดในการปราบ ${m.name}! ไอเทมทั้งหมดเข้ากระเป๋าทันที!`,
         type: 'mvp',
       });
     }
 
-    // Drop Zeny + Loot items onto the ground
-    const zenyDrop = Math.round(m.zenyMin + Math.random() * (m.zenyMax - m.zenyMin));
-    this.spawnLoot(m.mesh.position.x, m.mesh.position.z, undefined, zenyDrop);
+    this.callbacks.onSaveRequest();
 
-    const tpl = MONSTERS[m.templateId];
-    const dropRolls = m.isMvp ? 3 : 1;
-    for (let r = 0; r < dropRolls; r++) {
-      tpl.drops.forEach((d) => {
-        if (Math.random() <= d.chance) {
-          const ox = (Math.random() - 0.5) * (m.isMvp ? 4.5 : 1.6);
-          const oz = (Math.random() - 0.5) * (m.isMvp ? 4.5 : 1.6);
-          this.spawnLoot(m.mesh.position.x + ox, m.mesh.position.z + oz, d.itemId);
-        }
-      });
-    }
-
-    // Check Dungeon Instance Wave progression
+    // Check Endless Tower or Dungeon Instance progression
     const mapDef = MAPS[this.saveState.mapId];
-    if (mapDef.isInstance) {
+    if (this.saveState.mapId === 'endless_tower') {
+      const anyAlive = this.monsters.some((mob) => !mob.dead);
+      if (!anyAlive && !this.towerClearedFlag) {
+        this.towerClearedFlag = true;
+        const f = this.saveState.towerFloor || 1;
+        this.saveState.bestTowerFloor = Math.max(this.saveState.bestTowerFloor || 1, f);
+        this.callbacks.onTowerFloorCleared?.(f);
+        this.callbacks.onChat({
+          sender: 'Endless Tower',
+          text: `🎉 เคลียร์หอคอยชั้นที่ ${f}/100 สำเร็จแล้ว! กดปุ่ม "ขึ้นชั้นถัดไป" ด้านบนเพื่อไต่หอคอยต่อ`,
+          type: 'mvp',
+        });
+      }
+    } else if (mapDef.isInstance) {
       const anyAlive = this.monsters.some((mob) => !mob.dead);
       if (!anyAlive) {
         if (this.instanceWave < this.instanceMaxWaves) {
           this.instanceWave++;
           setTimeout(() => {
-            if (!this.disposed && MAPS[this.saveState.mapId].isInstance) {
+            if (!this.disposed && MAPS[this.saveState.mapId].isInstance && this.saveState.mapId !== 'endless_tower') {
               this.spawnInstanceWave(this.saveState.mapId, this.instanceWave);
             }
           }, 1500);
         } else {
           this.callbacks.onChat({
             sender: 'Dungeon',
-            text: '🎉 พิชิตดันเจี้ยนพิเศษสำเร็จ! เก็บไอเทมแล้วสามารถกดวาร์ปกลับเมืองได้',
+            text: '🎉 พิชิตดันเจี้ยนพิเศษสำเร็จ! ของรางวัลถูกเก็บเข้ากระเป๋าเรียบร้อยแล้ว',
             type: 'mvp',
           });
         }
@@ -1695,13 +2457,28 @@ export class GameEngine {
       this.saveState.exp -= this.saveState.maxExp;
       this.saveState.baseLv++;
       this.saveState.statPoints += 5;
-      this.saveState.maxExp = Math.round(this.saveState.maxExp * 1.35 + 80);
+      this.saveState.maxExp = calcMaxExp(this.saveState.baseLv, this.saveState.rebirthCount ?? 0);
       leveledUp = true;
     }
-    while (this.saveState.jobExp >= this.saveState.maxJobExp) {
+    let jobLeveledUp = false;
+    const maxJobCap = (this.saveState.jobTier ?? 1) === 3 ? 40 : 30;
+    while (this.saveState.jobExp >= this.saveState.maxJobExp && this.saveState.jobLv < maxJobCap) {
       this.saveState.jobExp -= this.saveState.maxJobExp;
       this.saveState.jobLv++;
-      this.saveState.maxJobExp = Math.round(this.saveState.maxJobExp * 1.3 + 50);
+      this.saveState.skillPoints = (this.saveState.skillPoints ?? 0) + 2;
+      this.saveState.maxJobExp = calcMaxJobExp(this.saveState.jobLv, this.saveState.jobTier ?? 1);
+      jobLeveledUp = true;
+    }
+    if (this.saveState.jobLv >= maxJobCap) {
+      this.saveState.jobExp = Math.min(this.saveState.jobExp, this.saveState.maxJobExp);
+    }
+
+    if (jobLeveledUp) {
+      this.callbacks.onChat({
+        sender: 'Job Up',
+        text: `⚡ Job Level Up! เลื่อนเป็น Job Lv.${this.saveState.jobLv} (+2 Skill Points อัพความแรงสกิล)`,
+        type: 'mvp',
+      });
     }
 
     if (leveledUp) {
@@ -1745,27 +2522,146 @@ export class GameEngine {
     isMoving: boolean,
     time: number,
     swinging: boolean,
-    casting: boolean
+    casting: boolean,
+    rideOffset = 0,
+    animAction: CharAnimAction = 'none',
+    animProgress = 0,
+    job: JobClass = 'swordsman'
   ): void {
+    const p = THREE.MathUtils.clamp(animProgress, 0, 1);
+
+    if (animAction !== 'none' && animProgress > 0) {
+      if (animAction === 'slash' || animAction === 'slash_alt') {
+        const dir = animAction === 'slash_alt' ? -1 : 1;
+        const swingCurve = p < 0.24 ? -p / 0.24 : Math.sin(((p - 0.24) / 0.76) * Math.PI * 0.85);
+        char.bodyPivot.rotation.y = THREE.MathUtils.lerp(-0.55 * dir, 0.78 * dir, p);
+        char.bodyPivot.rotation.x = Math.sin(p * Math.PI) * 0.28;
+        char.bodyPivot.rotation.z = -0.14 * dir * Math.sin(p * Math.PI);
+        char.rightArm.rotation.x = -2.35 + swingCurve * 2.55;
+        char.rightArm.rotation.z = dir * (-0.55 + p * 1.15);
+        char.leftArm.rotation.x = 0.55 * Math.sin(p * Math.PI);
+        char.leftArm.rotation.z = 0.25;
+        char.leftLeg.rotation.x = 0.38 * Math.sin(p * Math.PI);
+        char.rightLeg.rotation.x = -0.38 * Math.sin(p * Math.PI);
+        char.bodyPivot.position.y = rideOffset + Math.sin(p * Math.PI) * 0.14;
+        return;
+      }
+
+      if (animAction === 'bow' || animAction === 'rapid_shot') {
+        const drawPulse =
+          animAction === 'rapid_shot'
+            ? Math.sin(p * Math.PI * 4) * 0.45
+            : p < 0.4
+              ? p / 0.4
+              : 1 - (p - 0.4) / 0.6;
+        char.bodyPivot.rotation.y = 0.52;
+        char.bodyPivot.rotation.x = -0.12 * drawPulse;
+        char.bodyPivot.rotation.z = 0;
+        char.leftArm.rotation.x = -1.55;
+        char.leftArm.rotation.z = 0.22;
+        char.rightArm.rotation.x = -1.62 - drawPulse * 0.45;
+        char.rightArm.rotation.z = -0.25 - drawPulse * 0.35;
+        char.leftLeg.rotation.x = 0.24;
+        char.rightLeg.rotation.x = -0.24;
+        char.bodyPivot.position.y =
+          rideOffset + (animAction === 'rapid_shot' ? Math.abs(Math.sin(p * Math.PI * 2)) * 0.16 : Math.sin(p * Math.PI) * 0.1);
+        return;
+      }
+
+      if (animAction === 'cast') {
+        const release = p > 0.52 ? (p - 0.52) / 0.48 : 0;
+        char.bodyPivot.rotation.y = Math.sin(p * Math.PI * 2) * 0.22;
+        char.bodyPivot.rotation.x = release > 0 ? Math.sin(release * Math.PI) * 0.26 : -0.16 * Math.sin((p / 0.52) * Math.PI);
+        char.bodyPivot.rotation.z = 0;
+        char.rightArm.rotation.x = -2.45 + release * 1.45;
+        char.rightArm.rotation.z = -0.2 + Math.sin(p * Math.PI * 3) * 0.22;
+        char.leftArm.rotation.x = -2.1 + release * 1.1;
+        char.leftArm.rotation.z = 0.2;
+        char.bodyPivot.position.y = rideOffset + Math.sin(p * Math.PI) * 0.22;
+        return;
+      }
+
+      if (animAction === 'spin') {
+        char.bodyPivot.rotation.y = p * Math.PI * 4;
+        char.bodyPivot.rotation.x = 0.22 * Math.sin(p * Math.PI);
+        char.bodyPivot.rotation.z = 0;
+        char.rightArm.rotation.x = -1.25;
+        char.rightArm.rotation.z = -1.35;
+        char.leftArm.rotation.x = -0.8;
+        char.leftArm.rotation.z = 1.15;
+        char.leftLeg.rotation.x = 0.35;
+        char.rightLeg.rotation.x = -0.35;
+        char.bodyPivot.position.y = rideOffset + Math.sin(p * Math.PI) * 0.72;
+        return;
+      }
+
+      if (animAction === 'leap_slam' || animAction === 'asura') {
+        const isAsura = animAction === 'asura';
+        const slamPhase = p < 0.48 ? 0 : (p - 0.48) / 0.52;
+        char.bodyPivot.rotation.y = isAsura ? Math.sin(p * Math.PI) * 0.45 : 0;
+        char.bodyPivot.rotation.x = p < 0.48 ? -0.24 : THREE.MathUtils.lerp(-0.24, 0.48, Math.sin(slamPhase * Math.PI * 0.5));
+        char.bodyPivot.rotation.z = 0;
+        if (p < 0.48) {
+          char.rightArm.rotation.x = -2.85;
+          char.leftArm.rotation.x = -2.65;
+          char.rightArm.rotation.z = -0.18;
+          char.leftArm.rotation.z = 0.18;
+        } else {
+          char.rightArm.rotation.x = THREE.MathUtils.lerp(-2.85, 0.45, slamPhase);
+          char.leftArm.rotation.x = THREE.MathUtils.lerp(-2.65, 0.35, slamPhase);
+          char.rightArm.rotation.z = 0;
+          char.leftArm.rotation.z = 0;
+        }
+        char.leftLeg.rotation.x = p < 0.48 ? 0.55 : -0.35;
+        char.rightLeg.rotation.x = p < 0.48 ? -0.45 : 0.45;
+        char.bodyPivot.position.y = rideOffset + Math.sin(p * Math.PI) * (isAsura ? 1.45 : 1.05);
+        return;
+      }
+    }
+
+    char.bodyPivot.rotation.y = THREE.MathUtils.lerp(char.bodyPivot.rotation.y, 0, 0.28);
+    char.bodyPivot.rotation.x = THREE.MathUtils.lerp(char.bodyPivot.rotation.x, 0, 0.28);
+    char.bodyPivot.rotation.z = THREE.MathUtils.lerp(char.bodyPivot.rotation.z, 0, 0.28);
+    char.rightArm.rotation.z = THREE.MathUtils.lerp(char.rightArm.rotation.z, 0, 0.25);
+    char.leftArm.rotation.z = THREE.MathUtils.lerp(char.leftArm.rotation.z, 0, 0.25);
+
     if (swinging) {
-      char.rightArm.rotation.x = -2.1 + Math.sin(time * 28) * 1.1;
-      char.leftArm.rotation.x = 0.3;
+      if (job === 'archer') {
+        char.bodyPivot.rotation.y = 0.42;
+        char.leftArm.rotation.x = -1.5;
+        char.rightArm.rotation.x = -1.55 + Math.sin(time * 26) * 0.35;
+      } else if (job === 'mage' || job === 'priest') {
+        char.rightArm.rotation.x = -2.2 + Math.sin(time * 18) * 0.4;
+        char.leftArm.rotation.x = -1.9;
+      } else {
+        char.bodyPivot.rotation.y = Math.sin(time * 24) * 0.45;
+        char.bodyPivot.rotation.x = 0.16;
+        char.rightArm.rotation.x = -2.1 + Math.sin(time * 28) * 1.15;
+        char.leftArm.rotation.x = 0.35;
+      }
     } else if (casting) {
-      char.rightArm.rotation.x = -2.4;
-      char.leftArm.rotation.x = -2.4;
-    } else if (isMoving) {
+      char.rightArm.rotation.x = -2.4 + Math.sin(time * 16) * 0.22;
+      char.leftArm.rotation.x = -2.2;
+      char.bodyPivot.position.y = rideOffset + 0.12 + Math.sin(time * 10) * 0.05;
+    } else if (isMoving && rideOffset === 0) {
       const stride = Math.sin(time * 12) * 0.68;
       char.leftLeg.rotation.x = stride;
       char.rightLeg.rotation.x = -stride;
       char.leftArm.rotation.x = -stride * 0.7;
       char.rightArm.rotation.x = stride * 0.7;
       char.bodyPivot.position.y = Math.abs(Math.sin(time * 12)) * 0.08;
+    } else if (isMoving && rideOffset > 0) {
+      char.leftLeg.rotation.x = 0.35;
+      char.rightLeg.rotation.x = 0.35;
+      char.leftArm.rotation.x = -0.35;
+      char.rightArm.rotation.x = -0.35;
+      char.bodyPivot.position.y = rideOffset + Math.abs(Math.sin(time * 14)) * 0.1;
     } else {
-      char.leftLeg.rotation.x = THREE.MathUtils.lerp(char.leftLeg.rotation.x, 0, 0.2);
-      char.rightLeg.rotation.x = THREE.MathUtils.lerp(char.rightLeg.rotation.x, 0, 0.2);
+      char.leftLeg.rotation.x = THREE.MathUtils.lerp(char.leftLeg.rotation.x, rideOffset > 0 ? 0.3 : 0, 0.2);
+      char.rightLeg.rotation.x = THREE.MathUtils.lerp(char.rightLeg.rotation.x, rideOffset > 0 ? 0.3 : 0, 0.2);
       char.leftArm.rotation.x = THREE.MathUtils.lerp(char.leftArm.rotation.x, 0, 0.2);
       char.rightArm.rotation.x = THREE.MathUtils.lerp(char.rightArm.rotation.x, 0, 0.2);
-      char.bodyPivot.position.y = Math.sin(time * 3) * 0.03;
+      char.bodyPivot.position.y = rideOffset + Math.sin(time * 3) * 0.03;
     }
   }
 
@@ -1873,6 +2769,8 @@ export class GameEngine {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
+      this.composer?.setSize(w, h);
+      this.bloomPass?.resolution.set(w, h);
     };
 
     const onContextLost = (e: Event) => {
@@ -1937,7 +2835,11 @@ export class GameEngine {
     this.stepSimulation(dt, rawDt, elapsed);
     this.vfx.update(rawDt);
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.composer && !this.isSoftwareGl && this.saveState.settings.quality !== 'low') {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
 
     if (this.isSoftwareGl) {
       this.afterDraw(this.tick);
@@ -1950,7 +2852,7 @@ export class GameEngine {
     const mapDef = MAPS[this.saveState.mapId];
     const derived = this.getDerived();
 
-    // 1. Day/Night Cycle
+    // 1. Day/Night Cycle & Sky Dome / Sun / Stars
     const mode = this.saveState.settings.timeMode;
     if (mode === 'auto') {
       this.timeCycle = (this.timeCycle + rawDt * 0.008) % 1;
@@ -1964,30 +2866,54 @@ export class GameEngine {
 
     const sunAngle = this.timeCycle * Math.PI * 2;
     const dayFactor = THREE.MathUtils.clamp(Math.sin(sunAngle) * 0.8 + 0.5, 0, 1);
+    const isDungeon = mapDef.groundTheme === 'dungeon';
     _skyDayCol.set(mapDef.skyDay);
     _skyNightCol.set(mapDef.skyNight);
     _curSkyCol.copy(_skyNightCol).lerp(_skyDayCol, dayFactor);
-    if (dayFactor > 0.2 && dayFactor < 0.55) {
+    if (!isDungeon && dayFactor > 0.2 && dayFactor < 0.55) {
       _curSkyCol.lerp(_skySunsetCol, 0.32);
     }
     this.scene.background = _curSkyCol;
+    this.skyDome.position.copy(this.playerPos);
+    this.starField.position.copy(this.playerPos);
+    this.skyUniforms.uHorizonColor.value.copy(_curSkyCol);
+    this.skyUniforms.uTopColor.value
+      .copy(_curSkyCol)
+      .multiplyScalar(isDungeon ? 0.55 : 0.65)
+      .lerp(new THREE.Color(isDungeon ? '#090d16' : '#1d4ed8'), isDungeon ? 0.6 : 0.35 * dayFactor);
+    this.skyUniforms.uSunDir.value
+      .set(Math.cos(sunAngle) * 0.6, 0.35 + dayFactor * 0.65, 0.45)
+      .normalize();
+    this.skyUniforms.uNightFactor.value = 1 - dayFactor;
+    this.sunDisc.visible = !isDungeon;
+    if (!isDungeon) {
+      this.sunDisc.position
+        .copy(this.playerPos)
+        .addScaledVector(this.skyUniforms.uSunDir.value, 145);
+      (this.sunDisc.material as THREE.MeshBasicMaterial).color.set(
+        dayFactor < 0.28 ? '#e2e8f0' : dayFactor < 0.55 ? '#fb923c' : '#fef08a'
+      );
+    }
+    (this.starField.material as THREE.PointsMaterial).opacity = isDungeon
+      ? 0
+      : THREE.MathUtils.clamp((0.45 - dayFactor) * 2.2, 0, 0.88);
     if (this.scene.fog instanceof THREE.FogExp2) {
       this.scene.fog.color.copy(_curSkyCol);
       this.scene.fog.density =
         this.saveState.settings.quality === 'low'
-          ? 0.017
-          : mapDef.groundTheme === 'dungeon'
-            ? 0.022
-            : 0.009;
+          ? 0.015
+          : isDungeon
+            ? 0.02
+            : 0.0075;
     }
-    this.sunLight.intensity = mapDef.groundTheme === 'dungeon' ? 0.55 : 0.45 + dayFactor * 1.25;
+    this.sunLight.intensity = isDungeon ? 0.62 : 0.5 + dayFactor * 1.32;
     this.sunLight.position.set(
       this.playerPos.x + Math.cos(sunAngle) * 32,
       18 + dayFactor * 28,
       this.playerPos.z + 24
     );
     this.sunLight.target.position.copy(this.playerPos);
-    this.hemiLight.intensity = mapDef.groundTheme === 'dungeon' ? 0.42 : 0.38 + dayFactor * 0.45;
+    this.hemiLight.intensity = isDungeon ? 0.48 : 0.45 + dayFactor * 0.48;
     this.nightLights.forEach((l) => {
       l.intensity = 7 + Math.sin(elapsed * 8) * 1.5;
     });
@@ -2006,7 +2932,7 @@ export class GameEngine {
       this.ambientParticles.position.y = Math.sin(elapsed * 0.9) * 0.25;
     }
 
-    // 2. Cooldowns & Buffs & Passive Regen
+    // 2. Cooldowns & Buffs & Passive Regen & Auto-Heal HP/SP
     Object.keys(this.skillCooldowns).forEach((k) => {
       if (this.skillCooldowns[k] > 0) {
         this.skillCooldowns[k] = Math.max(0, this.skillCooldowns[k] - rawDt);
@@ -2016,13 +2942,76 @@ export class GameEngine {
     if (this.attackCooldown > 0) this.attackCooldown = Math.max(0, this.attackCooldown - dt);
     if (this.swingAnimTimer > 0) this.swingAnimTimer = Math.max(0, this.swingAnimTimer - rawDt);
     if (this.castAnimTimer > 0) this.castAnimTimer = Math.max(0, this.castAnimTimer - rawDt);
+    if (this.playerAnimTimer > 0) {
+      this.playerAnimTimer = Math.max(0, this.playerAnimTimer - rawDt);
+      if (this.playerAnimTimer <= 0) this.playerAnimAction = 'none';
+    }
+    if (this.camShake > 0) this.camShake = Math.max(0, this.camShake - rawDt * 2.6);
     if (this.portalCooldown > 0) this.portalCooldown = Math.max(0, this.portalCooldown - rawDt);
     if (this.dodgeCooldown > 0) this.dodgeCooldown = Math.max(0, this.dodgeCooldown - rawDt);
     if (this.dodgeActiveTimer > 0) this.dodgeActiveTimer = Math.max(0, this.dodgeActiveTimer - rawDt);
     if (this.dodgeIFrameTimer > 0) this.dodgeIFrameTimer = Math.max(0, this.dodgeIFrameTimer - rawDt);
+    if (this.autoSkillStagger > 0) this.autoSkillStagger = Math.max(0, this.autoSkillStagger - rawDt);
+    if (this.autoHealHpCd > 0) this.autoHealHpCd = Math.max(0, this.autoHealHpCd - rawDt);
+    if (this.autoHealSpCd > 0) this.autoHealSpCd = Math.max(0, this.autoHealSpCd - rawDt);
+    if (this.inCombatTimer > 0) this.inCombatTimer = Math.max(0, this.inCombatTimer - rawDt);
 
     this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + dt * (mapDef.isTown ? 35 : 8));
     this.saveState.sp = Math.min(derived.maxSp, this.saveState.sp + dt * (mapDef.isTown ? 14 : 4.5));
+
+    // Auto-Heal HP Potion
+    if (this.saveState.settings.autoHealHp && this.autoHealHpCd <= 0) {
+      const hpThresh = derived.maxHp * ((this.saveState.settings.autoHealHpPct ?? 65) / 100);
+      if (this.saveState.hp < hpThresh) {
+        const hpCandidates = ['orange_potion', 'red_potion', 'apple', 'yggdrasil_berry'];
+        const pot = hpCandidates
+          .map((id) => this.saveState.inventory.find((i) => i.id === id && i.quantity > 0))
+          .find(Boolean);
+        if (pot) {
+          this.autoHealHpCd = 1.6;
+          const prevHp = this.saveState.hp;
+          const nextHp = pot.healHp ? Math.min(derived.maxHp, this.saveState.hp + pot.healHp) : this.saveState.hp;
+          const nextSp = pot.healSp ? Math.min(derived.maxSp, this.saveState.sp + pot.healSp) : this.saveState.sp;
+          this.saveState.hp = nextHp;
+          this.saveState.sp = nextSp;
+          this.saveState.inventory = this.saveState.inventory
+            .map((i) => (i.id === pot.id ? { ...i, quantity: i.quantity - 1 } : i))
+            .filter((i) => i.quantity > 0);
+          const healed = Math.max(1, Math.round(nextHp - prevHp));
+          this.vfx.spawnHealPillar(this.playerPos);
+          this.emitFloatingNumber(this.playerPos, healed, false, true, 'AUTO HP');
+          soundEngine.playHeal();
+          this.callbacks.onSaveRequest();
+        }
+      }
+    }
+
+    // Auto-Heal SP Potion
+    if (this.saveState.settings.autoHealSp && this.autoHealSpCd <= 0) {
+      const spThresh = derived.maxSp * ((this.saveState.settings.autoHealSpPct ?? 35) / 100);
+      if (this.saveState.sp < spThresh) {
+        const spCandidates = ['blue_potion', 'yggdrasil_berry'];
+        const pot = spCandidates
+          .map((id) => this.saveState.inventory.find((i) => i.id === id && i.quantity > 0))
+          .find(Boolean);
+        if (pot) {
+          this.autoHealSpCd = 2.0;
+          const prevSp = this.saveState.sp;
+          const nextHp = pot.healHp ? Math.min(derived.maxHp, this.saveState.hp + pot.healHp) : this.saveState.hp;
+          const nextSp = pot.healSp ? Math.min(derived.maxSp, this.saveState.sp + pot.healSp) : this.saveState.sp;
+          this.saveState.hp = nextHp;
+          this.saveState.sp = nextSp;
+          this.saveState.inventory = this.saveState.inventory
+            .map((i) => (i.id === pot.id ? { ...i, quantity: i.quantity - 1 } : i))
+            .filter((i) => i.quantity > 0);
+          const restored = Math.max(1, Math.round(nextSp - prevSp));
+          this.vfx.spawnBlessingAura(this.playerPos);
+          this.emitFloatingNumber(this.playerPos, restored, false, true, 'AUTO SP');
+          soundEngine.playHeal();
+          this.callbacks.onSaveRequest();
+        }
+      }
+    }
 
     // 3. MVP 5-Minute Countdown
     this.saveState.mvpTimerSec = Math.max(0, this.saveState.mvpTimerSec - rawDt);
@@ -2062,6 +3051,7 @@ export class GameEngine {
     }
 
     let isMoving = false;
+    const autoMode = this.saveState.settings.autoBattleMode || 'roam';
     if (this.dodgeActiveTimer > 0) {
       this.moveWithCollision(
         this.playerPos,
@@ -2071,9 +3061,10 @@ export class GameEngine {
       );
       isMoving = true;
     } else if (Math.abs(moveX) > 0.05 || Math.abs(moveZ) > 0.05) {
-      // Camera-relative movement
+      // Camera-relative movement cancels auto-path
       this.moveTarget = null;
       this.targetNpcId = null;
+      this.autoPathTarget = null;
       const len = Math.hypot(moveX, moveZ);
       const nx = moveX / len;
       const nz = moveZ / len;
@@ -2084,6 +3075,48 @@ export class GameEngine {
       this.moveWithCollision(this.playerPos, wx * derived.moveSpeed * dt, wz * derived.moveSpeed * dt, mapDef.bounds);
       this.playerYaw = Math.atan2(wx, wz);
       isMoving = true;
+    } else if (this.autoPathTarget) {
+      if (this.autoPathTarget.mapId !== this.saveState.mapId) {
+        const directPortal = this.portals.find((p) => p.targetMap === this.autoPathTarget!.mapId);
+        const townPortal = this.portals.find((p) => p.targetMap === 'prontera') || this.portals[0];
+        const chosenPortal = directPortal || townPortal;
+        if (chosenPortal) {
+          const dx = chosenPortal.x - this.playerPos.x;
+          const dz = chosenPortal.z - this.playerPos.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.8) {
+            this.moveWithCollision(
+              this.playerPos,
+              (dx / dist) * derived.moveSpeed * dt,
+              (dz / dist) * derived.moveSpeed * dt,
+              mapDef.bounds
+            );
+            this.playerYaw = Math.atan2(dx, dz);
+            isMoving = true;
+          }
+        } else {
+          // Instance maps without return portals: teleport directly
+          const targetMapId = this.autoPathTarget.mapId;
+          this.loadMap(targetMapId, 0, targetMapId === 'prontera' ? 8 : 0);
+          return;
+        }
+      } else {
+        const dx = this.autoPathTarget.x - this.playerPos.x;
+        const dz = this.autoPathTarget.z - this.playerPos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist <= 2.1) {
+          this.autoPathTarget = null;
+        } else {
+          this.moveWithCollision(
+            this.playerPos,
+            (dx / dist) * derived.moveSpeed * dt,
+            (dz / dist) * derived.moveSpeed * dt,
+            mapDef.bounds
+          );
+          this.playerYaw = Math.atan2(dx, dz);
+          isMoving = true;
+        }
+      }
     } else if (this.targetNpcId) {
       const npc = this.npcs.find((n) => n.id === this.targetNpcId);
       if (npc) {
@@ -2107,15 +3140,39 @@ export class GameEngine {
       }
     } else if (this.targetMonsterUid || this.saveState.settings.autoBattle) {
       let target = this.monsters.find((m) => m.uid === this.targetMonsterUid && !m.dead);
+      if (target && this.saveState.settings.autoBattle && autoMode === 'stay') {
+        if (Math.hypot(target.mesh.position.x - this.autoAnchorPos.x, target.mesh.position.z - this.autoAnchorPos.z) > 14.5) {
+          target = undefined;
+          this.targetMonsterUid = null;
+        }
+      }
       if (!target && this.saveState.settings.autoBattle) {
-        target = this.findAttackTarget(40) || undefined;
+        if (autoMode === 'stay') {
+          let best: ActiveMonster | null = null;
+          let bestD = 13.5;
+          for (const m of this.monsters) {
+            if (m.dead) continue;
+            const dAnchor = Math.hypot(m.mesh.position.x - this.autoAnchorPos.x, m.mesh.position.z - this.autoAnchorPos.z);
+            if (dAnchor <= 13.5 && dAnchor < bestD) {
+              bestD = dAnchor;
+              best = m;
+            }
+          }
+          target = best || undefined;
+        } else {
+          target = this.findAttackTarget(52) || undefined;
+        }
         if (target) this.targetMonsterUid = target.uid;
       }
+
       if (target) {
+        this.inCombatTimer = 4.5;
         const dx = target.mesh.position.x - this.playerPos.x;
         const dz = target.mesh.position.z - this.playerPos.z;
         const dist = Math.hypot(dx, dz);
-        const atkRange = this.saveState.customization.job === 'swordsman' ? 2.6 : 9.5;
+        const job = this.saveState.customization.job;
+        const atkRange =
+          job === 'archer' ? 16.0 : job === 'mage' ? 15.0 : job === 'priest' ? 12.0 : 2.6;
         this.playerYaw = Math.atan2(dx, dz);
 
         if (dist > atkRange) {
@@ -2129,43 +3186,191 @@ export class GameEngine {
         } else if (this.attackCooldown <= 0) {
           // Perform Auto-Attack!
           this.attackCooldown = 1 / derived.attackSpeed;
-          this.swingAnimTimer = 0.25;
-          const isSwordsman = this.saveState.customization.job === 'swordsman';
-          const baseStat = isSwordsman ? derived.atk : derived.matk;
+          const isMagicJob = job === 'mage' || job === 'priest';
+          if (job === 'swordsman') {
+            this.swingComboStep = (this.swingComboStep + 1) % 2;
+            const swingDur = Math.min(0.26, Math.max(0.16, this.attackCooldown * 0.8));
+            this.swingAnimTimer = swingDur;
+            this.startPlayerAnim(this.swingComboStep === 0 ? 'slash' : 'slash_alt', swingDur);
+          } else if (job === 'archer') {
+            const bowDur = Math.min(0.22, Math.max(0.14, this.attackCooldown * 0.78));
+            this.swingAnimTimer = bowDur;
+            this.startPlayerAnim('bow', bowDur);
+          } else {
+            this.castAnimTimer = 0.26;
+            this.startPlayerAnim('cast', 0.26);
+          }
+
+          const baseStat = isMagicJob ? derived.matk : derived.atk;
           const isCrit = Math.random() * 100 < derived.critRate;
           let dmg = Math.round(baseStat * (0.95 + Math.random() * 0.2));
           if (isCrit) {
-            dmg = Math.round(dmg * 1.9);
-            if (derived.critFloor > 0) {
-              dmg = Math.max(derived.critFloor, dmg);
+            dmg = Math.round(dmg * (1.9 * (1 + derived.critDamageBonus)));
+            this.camShake = Math.max(this.camShake, 0.13);
+            if (job === 'archer') {
+              soundEngine.playBowShot(true);
+            } else {
+              soundEngine.playCrit();
             }
-            soundEngine.playCrit();
+          } else if (job === 'archer') {
+            soundEngine.playBowShot(false);
+          } else if (job === 'mage') {
+            soundEngine.playFireMagic();
+          } else if (job === 'priest') {
+            soundEngine.playHeal();
           } else {
             soundEngine.playSlash();
           }
 
-          if (isSwordsman) {
-            this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, isCrit);
-          } else {
-            this.vfx.spawnFireBolt(target.mesh.position);
+          const atkElement: ElementType =
+            job === 'archer'
+              ? this.saveState.activeArrowElement || 'neutral'
+              : job === 'mage'
+                ? 'fire'
+                : job === 'priest'
+                  ? 'holy'
+                  : 'neutral';
+          const { mult: elMult, isAdvantage } = getElementMultiplier(atkElement, target.element);
+          dmg = Math.round(dmg * elMult);
+          if (target.isMvp && derived.bossDamageBonus > 0) {
+            dmg = Math.round(dmg * (1 + derived.bossDamageBonus));
+          }
+          if (derived.spOnHit > 0) {
+            this.saveState.sp = Math.min(derived.maxSp, this.saveState.sp + derived.spOnHit);
           }
 
+          if (job === 'swordsman') {
+            this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, isCrit);
+            this.vfx.spawnHitBurst(target.mesh.position, isCrit, '#fbbf24');
+            soundEngine.playHitImpact(isCrit, false);
+          } else if (job === 'archer') {
+            this.vfx.spawnArrowProjectile(
+              this.playerPos,
+              target.mesh.position,
+              isCrit,
+              1,
+              ELEMENT_INFO[atkElement].color
+            );
+            const hitPos = target.mesh.position.clone();
+            const burstCol = ELEMENT_INFO[atkElement].color;
+            setTimeout(() => {
+              if (!this.disposed) {
+                this.vfx.spawnHitBurst(hitPos, isCrit, burstCol);
+                soundEngine.playHitImpact(isCrit, false);
+              }
+            }, 110);
+          } else if (job === 'mage') {
+            this.vfx.spawnMageFireball(this.playerPos, target.mesh.position, false);
+            const hitPos = target.mesh.position.clone();
+            setTimeout(() => {
+              if (!this.disposed) {
+                this.vfx.spawnHitBurst(hitPos, isCrit, '#f97316');
+                soundEngine.playHitImpact(isCrit, true);
+              }
+            }, 130);
+          } else {
+            this.vfx.spawnHolyLight(target.mesh.position);
+            this.vfx.spawnHitBurst(target.mesh.position, isCrit, '#fde047');
+            soundEngine.playHitImpact(isCrit, true);
+          }
+
+          this.applyLifesteal(derived, isCrit ? 1.35 : 1.0);
           this.damageMonster(
             target,
             dmg,
             isCrit,
             this.saveState.customization.name,
-            isCrit ? 'CRITICAL!' : undefined
+            isCrit ? 'CRITICAL!' : undefined,
+            isMagicJob,
+            isAdvantage
           );
 
-          // Auto-Battle smart skill usage
-          if (this.saveState.settings.autoBattle) {
-            if (this.saveState.customization.job === 'priest' && this.saveState.hp < derived.maxHp * 0.65) {
-              this.triggerSkill(1);
-            } else if ((this.skillCooldowns[SKILLS_BY_JOB[this.saveState.customization.job][0].id] || 0) <= 0) {
-              this.triggerSkill(1);
+          // Mage Fireball splashes nearby enemies!
+          if (job === 'mage') {
+            this.monsters.forEach((other) => {
+              if (
+                !other.dead &&
+                other.uid !== target.uid &&
+                other.mesh.position.distanceTo(target.mesh.position) <= 2.5
+              ) {
+                const { mult: splashElMult, isAdvantage: splashAdv } = getElementMultiplier('fire', other.element);
+                this.damageMonster(
+                  other,
+                  Math.round(dmg * 0.55 * splashElMult),
+                  false,
+                  this.saveState.customization.name,
+                  'FIREBALL',
+                  true,
+                  splashAdv
+                );
+              }
+            });
+          }
+
+          // Auto-Battle smart skill rotation (uses all unlocked skills 1–5!)
+          if (this.saveState.settings.autoBattle && this.autoSkillStagger <= 0) {
+            const jobSkills = SKILLS_BY_JOB[job];
+            const tier = this.saveState.jobTier ?? 1;
+            if (job === 'priest') {
+              if (
+                this.saveState.hp < derived.maxHp * 0.75 &&
+                (this.skillCooldowns[jobSkills[0].id] || 0) <= 0 &&
+                this.saveState.sp >= jobSkills[0].spCost
+              ) {
+                this.triggerSkill(1);
+                this.autoSkillStagger = 0.4;
+              } else if (
+                this.blessingTimer <= 2 &&
+                (this.skillCooldowns[jobSkills[1].id] || 0) <= 0 &&
+                this.saveState.sp >= jobSkills[1].spCost
+              ) {
+                this.triggerSkill(2);
+                this.autoSkillStagger = 0.4;
+              } else {
+                for (const hk of [5, 4, 3]) {
+                  const sk = jobSkills[hk - 1];
+                  if (
+                    sk &&
+                    (!sk.requiredTier || tier >= sk.requiredTier) &&
+                    (this.skillCooldowns[sk.id] || 0) <= 0 &&
+                    this.saveState.sp >= sk.spCost
+                  ) {
+                    this.triggerSkill(hk);
+                    this.autoSkillStagger = 0.4;
+                    break;
+                  }
+                }
+              }
+            } else {
+              for (const hotkey of [5, 4, 3, 2, 1]) {
+                const sk = jobSkills[hotkey - 1];
+                if (
+                  sk &&
+                  (!sk.requiredTier || tier >= sk.requiredTier) &&
+                  (this.skillCooldowns[sk.id] || 0) <= 0 &&
+                  this.saveState.sp >= sk.spCost
+                ) {
+                  this.triggerSkill(hotkey);
+                  this.autoSkillStagger = 0.4;
+                  break;
+                }
+              }
             }
           }
+        }
+      } else if (this.saveState.settings.autoBattle && autoMode === 'stay') {
+        const dx = this.autoAnchorPos.x - this.playerPos.x;
+        const dz = this.autoAnchorPos.z - this.playerPos.z;
+        const dA = Math.hypot(dx, dz);
+        if (dA > 2.0) {
+          this.moveWithCollision(
+            this.playerPos,
+            (dx / dA) * derived.moveSpeed * dt,
+            (dz / dA) * derived.moveSpeed * dt,
+            mapDef.bounds
+          );
+          this.playerYaw = Math.atan2(dx, dz);
+          isMoving = true;
         }
       }
     } else if (this.moveTarget) {
@@ -2186,6 +3391,11 @@ export class GameEngine {
       }
     }
 
+    const rideOffset = this.mountMesh ? 0.56 : 0;
+    const animProgress =
+      this.playerAnimTimer > 0 && this.playerAnimDuration > 0
+        ? 1 - this.playerAnimTimer / this.playerAnimDuration
+        : 0;
     this.playerChar.root.position.copy(this.playerPos);
     this.playerChar.root.rotation.y = this.playerYaw;
     this.animateCharacterLimbs(
@@ -2193,8 +3403,28 @@ export class GameEngine {
       isMoving,
       elapsed,
       this.swingAnimTimer > 0,
-      this.castAnimTimer > 0
+      this.castAnimTimer > 0,
+      rideOffset,
+      this.playerAnimAction,
+      animProgress,
+      this.saveState.customization.job
     );
+    if (this.mountMesh) {
+      this.mountMesh.position.y = isMoving ? Math.abs(Math.sin(elapsed * 14)) * 0.1 : Math.sin(elapsed * 3) * 0.02;
+    }
+
+    // Pet companion follow AI
+    if (this.petMesh) {
+      const targetPetX = this.playerPos.x - Math.sin(this.playerYaw) * 1.1 - Math.cos(this.playerYaw) * 1.15;
+      const targetPetZ = this.playerPos.z - Math.cos(this.playerYaw) * 1.1 + Math.sin(this.playerYaw) * 1.15;
+      this.petPos.x = THREE.MathUtils.damp(this.petPos.x, targetPetX, 5.5, rawDt);
+      this.petPos.z = THREE.MathUtils.damp(this.petPos.z, targetPetZ, 5.5, rawDt);
+      this.petMesh.position.set(this.petPos.x, Math.abs(Math.sin(elapsed * 5)) * 0.14, this.petPos.z);
+      this.petMesh.rotation.y = this.playerYaw;
+    }
+
+    // 3D Quest / Navigation Arrow under player's feet
+    this.updateNavArrow(elapsed);
 
     // 5. Portals Check
     for (const p of this.portals) {
@@ -2203,7 +3433,7 @@ export class GameEngine {
       }
       if (this.portalCooldown <= 0) {
         const d = Math.hypot(this.playerPos.x - p.x, this.playerPos.z - p.z);
-        if (d < 2.2) {
+        if (d < 2.6) {
           this.loadMap(p.targetMap, p.spawnX, p.spawnZ);
           return;
         }
@@ -2217,8 +3447,17 @@ export class GameEngine {
           m.respawnTimer -= rawDt;
           if (m.respawnTimer <= 0) {
             const tpl = MONSTERS[m.templateId];
+            const lvScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.28 : 1;
+            const rewardScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.12 : 1;
+            const scaledMaxHp = Math.round(tpl.maxHp * lvScale);
             m.dead = false;
-            m.hp = tpl.maxHp;
+            m.lv = tpl.isMvp ? Math.max(tpl.lv, this.saveState.baseLv + 5) : tpl.lv;
+            m.hp = scaledMaxHp;
+            m.maxHp = scaledMaxHp;
+            m.exp = Math.round(tpl.exp * rewardScale);
+            m.jobExp = Math.round(tpl.jobExp * rewardScale);
+            m.zenyMin = Math.round(tpl.zenyMin * rewardScale);
+            m.zenyMax = Math.round(tpl.zenyMax * rewardScale);
             m.damageContributors = {};
             m.skillCd = 4.5;
             m.fightTime = 0;
@@ -2232,7 +3471,8 @@ export class GameEngine {
 
       if (m.hitFlash > 0) {
         m.hitFlash = Math.max(0, m.hitFlash - rawDt);
-        m.mesh.scale.setScalar(1 + m.hitFlash * 0.7);
+        const flinch = m.hitFlash / 0.16;
+        m.mesh.scale.set(1 + flinch * 0.16, 1 - flinch * 0.11, 1 + flinch * 0.16);
       } else {
         m.mesh.scale.setScalar(1);
       }
@@ -2242,36 +3482,80 @@ export class GameEngine {
       const engaged =
         Object.keys(m.damageContributors).length > 0 || (m.aggressive && distToPlayer < 11);
 
-      if (m.isMvp && engaged) {
-        m.fightTime += rawDt;
-        if (m.phase === 1 && m.hp <= m.maxHp * 0.5) {
-          m.phase = 2;
-          this.vfx.spawnMagnumBreak(m.mesh.position);
-          soundEngine.playMvpSpawn();
-          this.callbacks.onChat({
-            sender: 'MVP Alert',
-            text: `⚠️ ${m.name} เข้าสู่ Phase 2 (Enrage)! สกิลบอสถี่และรุนแรงขึ้น รีบหลบวงแดง!`,
-            type: 'mvp',
-          });
+      if (m.isMvp) {
+        // MVP Boss NEVER focuses/locks onto our player character: targets AI allies/bots instead!
+        let decoyTarget: THREE.Vector3 | null = null;
+        let bestDecoyDist = 60;
+        for (const ally of this.aiAllies) {
+          const d = ally.char.root.position.distanceTo(m.mesh.position);
+          if (d < bestDecoyDist) {
+            bestDecoyDist = d;
+            decoyTarget = ally.char.root.position;
+          }
+        }
+        for (const bot of this.bots) {
+          const d = bot.char.root.position.distanceTo(m.mesh.position);
+          if (d < bestDecoyDist) {
+            bestDecoyDist = d;
+            decoyTarget = bot.char.root.position;
+          }
         }
 
-        m.skillCd -= rawDt;
-        if (m.skillCd <= 0 && distToPlayer < 26) {
-          m.skillCd = m.phase === 2 ? 4.8 : 6.4;
-          this.castBossTelegraphSkill(m);
-        }
-      }
+        if (engaged || decoyTarget) {
+          m.fightTime += rawDt;
+          if (m.phase === 1 && m.hp <= m.maxHp * 0.5) {
+            m.phase = 2;
+            this.vfx.spawnMagnumBreak(m.mesh.position);
+            soundEngine.playMvpSpawn();
+            this.callbacks.onChat({
+              sender: 'MVP Alert',
+              text: `⚠️ ${m.name} เข้าสู่ Phase 2 (Enrage)! สกิลบอสถี่และรุนแรงขึ้น รีบหลบวงแดง!`,
+              type: 'mvp',
+            });
+          }
 
-      if (engaged && distToPlayer < 22) {
+          m.skillCd -= rawDt;
+          if (m.skillCd <= 0 && (distToPlayer < 32 || decoyTarget)) {
+            m.skillCd = m.phase === 2 ? 4.8 : 6.4;
+            const skillAnchor = decoyTarget ?? m.mesh.position;
+            this.castBossTelegraphSkill(m, skillAnchor);
+          }
+
+          if (decoyTarget) {
+            const dx = decoyTarget.x - m.mesh.position.x;
+            const dz = decoyTarget.z - m.mesh.position.z;
+            m.mesh.rotation.y = Math.atan2(dx, dz);
+            if (bestDecoyDist > 3.4) {
+              m.mesh.position.x += (dx / bestDecoyDist) * m.speed * dt;
+              m.mesh.position.z += (dz / bestDecoyDist) * m.speed * dt;
+            } else if (m.attackCd <= 0) {
+              m.attackCd = 1.45;
+              this.vfx.spawnSlashArc(m.mesh.position, m.mesh.rotation.y, false, '#ef4444');
+            }
+          } else {
+            // Patrol arena anchor instead of chasing the player
+            const wanderX = m.homeX + Math.cos(elapsed * 0.45) * 4.5;
+            const wanderZ = m.homeZ + Math.sin(elapsed * 0.45) * 4.5;
+            const dx = wanderX - m.mesh.position.x;
+            const dz = wanderZ - m.mesh.position.z;
+            const wd = Math.hypot(dx, dz);
+            if (wd > 0.5) {
+              m.mesh.rotation.y = Math.atan2(dx, dz);
+              m.mesh.position.x += (dx / wd) * m.speed * 0.6 * dt;
+              m.mesh.position.z += (dz / wd) * m.speed * 0.6 * dt;
+            }
+          }
+        }
+      } else if (engaged && distToPlayer < 22) {
         const dx = this.playerPos.x - m.mesh.position.x;
         const dz = this.playerPos.z - m.mesh.position.z;
         m.mesh.rotation.y = Math.atan2(dx, dz);
-        const reach = m.isMvp ? 3.2 : 2.1;
+        const reach = 2.1;
         if (distToPlayer > reach) {
           m.mesh.position.x += (dx / distToPlayer) * m.speed * dt;
           m.mesh.position.z += (dz / distToPlayer) * m.speed * dt;
         } else if (m.attackCd <= 0) {
-          m.attackCd = m.isMvp ? 1.45 : 1.8;
+          m.attackCd = 1.8;
           if (this.dodgeIFrameTimer > 0) {
             this.emitFloatingNumber(this.playerPos, 0, false, true, 'EVADE!');
           } else {
@@ -2310,7 +3594,8 @@ export class GameEngine {
             );
           }
         }
-        soundEngine.playFireMagic();
+        soundEngine.playHeavySkill('fire');
+        this.camShake = Math.max(this.camShake, 0.35);
 
         let hitPlayer = false;
         if (sk.shape === 'circle') {
@@ -2348,13 +3633,21 @@ export class GameEngine {
       }
     }
 
-    // 7. Loot Pickups (Auto-pickup when player walks within 2.5m)
+    // 7. Loot Pickups (Auto-pickup within 2.6m, or Pet Magnet within 16m!)
+    const hasPet = Boolean(this.saveState.equippedPetId && this.saveState.equippedPetId !== 'none');
     for (let i = this.loots.length - 1; i >= 0; i--) {
       const loot = this.loots[i];
       loot.age += dt;
       loot.mesh.rotation.y += dt * 2.2;
       loot.mesh.position.y = Math.sin(elapsed * 4 + i) * 0.12;
       const d = Math.hypot(this.playerPos.x - loot.x, this.playerPos.z - loot.z);
+      if (hasPet && d < 16 && d >= 2.6) {
+        const pull = 12 * rawDt;
+        loot.x += ((this.playerPos.x - loot.x) / d) * pull;
+        loot.z += ((this.playerPos.z - loot.z) / d) * pull;
+        loot.mesh.position.x = loot.x;
+        loot.mesh.position.z = loot.z;
+      }
       if (d < 2.6 || loot.age > 45) {
         if (d < 2.6) {
           soundEngine.playLoot();
@@ -2371,7 +3664,7 @@ export class GameEngine {
       }
     }
 
-    // 8. AI Adventurers (10–15 Bots): Walk town, emote, and RUSH to MVP Boss when spawned!
+    // 8. AI Adventurers (10–15 Bots): 50% translucent VFX so boss red danger zones stay clear!
     const activeMvp = this.monsters.find((m) => m.isMvp && !m.dead);
     this.bots.forEach((bot, idx) => {
       if (bot.attackCd > 0) bot.attackCd -= dt;
@@ -2385,25 +3678,26 @@ export class GameEngine {
       let swinging = false;
 
       if (activeMvp) {
-        // Rush MVP Boss!
         const dx = activeMvp.mesh.position.x - bPos.x;
         const dz = activeMvp.mesh.position.z - bPos.z;
         const dist = Math.hypot(dx, dz);
         bot.char.root.rotation.y = Math.atan2(dx, dz);
-        const stopDist = bot.job === 'swordsman' ? 2.8 : 7.5;
+        const stopDist = bot.job === 'swordsman' ? 2.8 : bot.job === 'archer' ? 11.5 : 8.5;
         if (dist > stopDist) {
           this.moveWithCollision(bPos, (dx / dist) * 6.5 * dt, (dz / dist) * 6.5 * dt, mapDef.bounds);
           moving = true;
         } else if (bot.attackCd <= 0) {
-          bot.attackCd = 1.2 + Math.random() * 0.6;
+          bot.attackCd = bot.job === 'archer' ? 0.62 + Math.random() * 0.25 : 1.05 + Math.random() * 0.4;
           swinging = true;
-          const botDmg = 45 + Math.round(Math.random() * 40);
+          const botDmg = 220 + Math.round(Math.random() * 240);
           if (bot.job === 'swordsman') {
-            this.vfx.spawnSlashArc(bPos, bot.char.root.rotation.y, true);
+            this.vfx.spawnSlashArc(bPos, bot.char.root.rotation.y, true, '#fde047', 0.5);
+          } else if (bot.job === 'archer') {
+            this.vfx.spawnArrowProjectile(bPos, activeMvp.mesh.position, false, 0.5, '#4ade80');
           } else if (bot.job === 'mage') {
-            this.vfx.spawnFireBolt(activeMvp.mesh.position);
+            this.vfx.spawnMageFireball(bPos, activeMvp.mesh.position, false, 0.5);
           } else {
-            this.vfx.spawnHolyLight(activeMvp.mesh.position);
+            this.vfx.spawnHolyLight(activeMvp.mesh.position, 0.5);
           }
           this.damageMonster(activeMvp, botDmg, false, bot.name);
         }
@@ -2425,10 +3719,10 @@ export class GameEngine {
           moving = true;
         }
       }
-      this.animateCharacterLimbs(bot.char, moving, elapsed + idx, swinging, false);
+      this.animateCharacterLimbs(bot.char, moving, elapsed + idx, swinging, false, 0, 'none', 0, bot.job);
     });
 
-    // 9. 3-Player Party AI Companions
+    // 9. 3-Player Party AI Companions (50% translucent VFX)
     this.aiAllies.forEach((ally, idx) => {
       if (ally.attackCd > 0) ally.attackCd -= dt;
       if (ally.skillCd > 0) ally.skillCd -= dt;
@@ -2436,40 +3730,43 @@ export class GameEngine {
       let moving = false;
       let swinging = false;
 
-      // Priest AI prioritizes healing player
       if (ally.job === 'priest' && ally.skillCd <= 0 && this.saveState.hp < derived.maxHp * 0.8) {
         ally.skillCd = 4.5;
         const healAmt = 360 + this.saveState.baseLv * 45;
         this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + healAmt);
-        this.vfx.spawnHealPillar(this.playerPos);
+        this.vfx.spawnHealPillar(this.playerPos, 0.5);
         this.emitFloatingNumber(this.playerPos, healAmt, false, true, 'PARTY HEAL');
         soundEngine.playHeal();
       }
 
-      const nearestMob = this.findAttackTarget(14);
+      const nearestMob = this.findAttackTarget(18);
       if (nearestMob && !mapDef.isTown) {
         const dx = nearestMob.mesh.position.x - aPos.x;
         const dz = nearestMob.mesh.position.z - aPos.z;
         const dist = Math.hypot(dx, dz);
         ally.char.root.rotation.y = Math.atan2(dx, dz);
-        const reach = ally.job === 'swordsman' ? 2.5 : 7.5;
+        const reach = ally.job === 'swordsman' ? 2.5 : ally.job === 'archer' ? 12.0 : 9.0;
         if (dist > reach) {
           this.moveWithCollision(aPos, (dx / dist) * 6.8 * dt, (dz / dist) * 6.8 * dt, mapDef.bounds);
           moving = true;
         } else if (ally.attackCd <= 0) {
-          ally.attackCd = ally.job === 'swordsman' ? 0.85 : 1.4;
+          ally.attackCd = ally.job === 'archer' ? 0.52 : ally.job === 'swordsman' ? 0.85 : 1.3;
           swinging = true;
           const rawAllyDmg =
             ally.job === 'swordsman'
-              ? Math.max(1500, 1500 + this.saveState.baseLv * 25)
-              : 420 + this.saveState.baseLv * 40;
-          const allyDmg = nearestMob.isMvp ? Math.round(rawAllyDmg * 0.55) : rawAllyDmg;
+              ? 620 + this.saveState.baseLv * 55
+              : ally.job === 'archer'
+                ? 520 + this.saveState.baseLv * 48
+                : 490 + this.saveState.baseLv * 44;
+          const allyDmg = nearestMob.isMvp ? Math.round(rawAllyDmg * 0.72) : rawAllyDmg;
           if (ally.job === 'swordsman') {
-            this.vfx.spawnSlashArc(aPos, ally.char.root.rotation.y, true);
+            this.vfx.spawnSlashArc(aPos, ally.char.root.rotation.y, true, '#fde047', 0.5);
+          } else if (ally.job === 'archer') {
+            this.vfx.spawnArrowProjectile(aPos, nearestMob.mesh.position, Math.random() < 0.35, 0.5, '#4ade80');
           } else if (ally.job === 'mage') {
-            this.vfx.spawnStormGust(nearestMob.mesh.position, 4.5);
+            this.vfx.spawnMageFireball(aPos, nearestMob.mesh.position, false, 0.5);
           } else {
-            this.vfx.spawnHolyLight(nearestMob.mesh.position);
+            this.vfx.spawnHolyLight(nearestMob.mesh.position, 0.5);
           }
           this.damageMonster(
             nearestMob,
@@ -2480,7 +3777,6 @@ export class GameEngine {
           );
         }
       } else {
-        // Follow player formation
         const fx = this.playerPos.x + (idx === 0 ? -2.4 : 2.4);
         const fz = this.playerPos.z + 2.2;
         const dx = fx - aPos.x;
@@ -2492,7 +3788,7 @@ export class GameEngine {
           moving = true;
         }
       }
-      this.animateCharacterLimbs(ally.char, moving, elapsed + idx * 1.3, swinging, false);
+      this.animateCharacterLimbs(ally.char, moving, elapsed + idx * 1.3, swinging, false, 0, 'none', 0, ally.job);
     });
 
     // 10. P2P Remote Peers Interpolation
@@ -2531,12 +3827,17 @@ export class GameEngine {
 
     const horiz = Math.cos(this.camPitch) * this.camDist;
     const vert = Math.sin(this.camPitch) * this.camDist;
+    const shakeMag = this.camShake * 0.42;
+    const shakeX = shakeMag > 0.002 ? (Math.random() - 0.5) * shakeMag : 0;
+    const shakeY = shakeMag > 0.002 ? (Math.random() - 0.5) * shakeMag : 0;
+    const shakeZ = shakeMag > 0.002 ? (Math.random() - 0.5) * shakeMag : 0;
     this.camera.position.set(
-      this.camLookAt.x + Math.sin(this.camYaw) * horiz,
-      this.camLookAt.y + vert,
-      this.camLookAt.z + Math.cos(this.camYaw) * horiz
+      this.camLookAt.x + Math.sin(this.camYaw) * horiz + shakeX,
+      this.camLookAt.y + vert + shakeY,
+      this.camLookAt.z + Math.cos(this.camYaw) * horiz + shakeZ
     );
-    this.camera.lookAt(this.camLookAt);
+    _v1.set(this.camLookAt.x + shakeX * 0.5, this.camLookAt.y + shakeY * 0.5, this.camLookAt.z + shakeZ * 0.5);
+    this.camera.lookAt(_v1);
 
     // 12. Periodic HUD & Auto-Save Sync (15 Hz HUD, 4s Save)
     this.hudSyncAccum += rawDt;
@@ -2550,6 +3851,82 @@ export class GameEngine {
       this.saveAccum = 0;
       this.callbacks.onSaveRequest();
     }
+  }
+
+  private updateNavArrow(elapsed: number): void {
+    let tx: number | null = null;
+    let tz: number | null = null;
+
+    if (this.autoPathTarget) {
+      if (this.autoPathTarget.mapId !== this.saveState.mapId) {
+        const directPortal = this.portals.find((p) => p.targetMap === this.autoPathTarget!.mapId);
+        const chosen = directPortal || this.portals.find((p) => p.targetMap === 'prontera') || this.portals[0];
+        if (chosen) {
+          tx = chosen.x;
+          tz = chosen.z;
+        }
+      } else {
+        tx = this.autoPathTarget.x;
+        tz = this.autoPathTarget.z;
+      }
+    } else {
+      const completedQ = QUESTS.find((qd) => this.saveState.quests[qd.id]?.status === 'completed');
+      const activeQ = QUESTS.find((qd) => this.saveState.quests[qd.id]?.status === 'active');
+      const qDef = completedQ || activeQ;
+      if (qDef) {
+        if (completedQ) {
+          const npc = this.npcs.find((n) => n.id === qDef.npcId);
+          if (npc) {
+            tx = npc.x;
+            tz = npc.z;
+          } else {
+            const p = this.portals.find((pt) => pt.targetMap === 'prontera') || this.portals[0];
+            if (p) {
+              tx = p.x;
+              tz = p.z;
+            }
+          }
+        } else if (qDef.targetMapId && qDef.targetMapId !== this.saveState.mapId) {
+          const p =
+            this.portals.find((pt) => pt.targetMap === qDef.targetMapId) ||
+            this.portals.find((pt) => pt.targetMap === 'prontera') ||
+            this.portals[0];
+          if (p) {
+            tx = p.x;
+            tz = p.z;
+          }
+        } else {
+          const matchMob = this.monsters.find(
+            (m) =>
+              !m.dead &&
+              (m.templateId === qDef.targetId || (qDef.targetType === 'kill_mvp' && m.isMvp))
+          );
+          if (matchMob) {
+            tx = matchMob.mesh.position.x;
+            tz = matchMob.mesh.position.z;
+          }
+        }
+      } else {
+        const boss = this.monsters.find((m) => m.isMvp && !m.dead);
+        if (boss) {
+          tx = boss.mesh.position.x;
+          tz = boss.mesh.position.z;
+        }
+      }
+    }
+
+    if (tx !== null && tz !== null) {
+      const dist = Math.hypot(tx - this.playerPos.x, tz - this.playerPos.z);
+      if (dist > 2.2) {
+        this.navArrowMesh.visible = true;
+        this.navArrowMesh.position.set(this.playerPos.x, 0.08, this.playerPos.z);
+        this.navArrowMesh.rotation.y = Math.atan2(tx - this.playerPos.x, tz - this.playerPos.z);
+        const pulse = 1 + Math.sin(elapsed * 6) * 0.08;
+        this.navArrowMesh.scale.setScalar(pulse);
+        return;
+      }
+    }
+    this.navArrowMesh.visible = false;
   }
 
   private emitHudSnapshot(derived: ReturnType<typeof computeDerivedStats>, elapsed: number): void {
@@ -2569,8 +3946,18 @@ export class GameEngine {
     const blips: MinimapBlip[] = [
       { x: this.playerPos.x / b, z: this.playerPos.z / b, type: 'player' },
     ];
-    this.portals.forEach((p) => blips.push({ x: p.x / b, z: p.z / b, type: 'portal', label: p.label }));
-    this.npcs.forEach((n) => blips.push({ x: n.x / b, z: n.z / b, type: 'npc' }));
+    this.portals.forEach((p) =>
+      blips.push({
+        x: p.x / b,
+        z: p.z / b,
+        type: 'portal',
+        label: p.label,
+        worldX: p.x,
+        worldZ: p.z,
+        targetMap: p.targetMap,
+      })
+    );
+    this.npcs.forEach((n) => blips.push({ x: n.x / b, z: n.z / b, type: 'npc', worldX: n.x, worldZ: n.z }));
     this.aiAllies.forEach((a) =>
       blips.push({ x: a.char.root.position.x / b, z: a.char.root.position.z / b, type: 'ally' })
     );
@@ -2592,6 +3979,7 @@ export class GameEngine {
           monsterBars.push({
             uid: m.uid,
             name: m.name,
+            element: m.element,
             hpPct: (m.hp / m.maxHp) * 100,
             isMvp: m.isMvp,
             x: sc.x,
@@ -2691,6 +4079,7 @@ export class GameEngine {
       ? {
           name: activeBoss.name,
           lv: activeBoss.lv,
+          element: activeBoss.element,
           hp: activeBoss.hp,
           maxHp: activeBoss.maxHp,
           phase: activeBoss.phase,
@@ -2711,6 +4100,8 @@ export class GameEngine {
       jobLv: this.saveState.jobLv,
       zeny: this.saveState.zeny,
       statPoints: this.saveState.statPoints,
+      skillPoints: this.saveState.skillPoints ?? 0,
+      lifestealPerHit: derived.lifestealPerHit,
       mapId: this.saveState.mapId,
       mvpTimerSec: Math.ceil(this.saveState.mvpTimerSec),
       mvpAliveName,
@@ -2718,6 +4109,7 @@ export class GameEngine {
         ? {
             name: targetMob.name,
             lv: targetMob.lv,
+            element: targetMob.element,
             hp: targetMob.hp,
             maxHp: targetMob.maxHp,
             isMvp: targetMob.isMvp,
@@ -2728,6 +4120,11 @@ export class GameEngine {
       timeOfDayLabel: timeLabel,
       instanceWave: this.instanceWave,
       instanceMaxWaves: this.instanceMaxWaves,
+      towerFloor: this.saveState.mapId === 'endless_tower' ? this.saveState.towerFloor || 1 : undefined,
+      towerCleared: this.saveState.mapId === 'endless_tower' ? this.towerClearedFlag : undefined,
+      navLabel: this.autoPathTarget?.label || null,
+      isMounted: Boolean(this.saveState.isMounted && this.saveState.equippedMountId !== 'none'),
+      inCombat: this.inCombatTimer > 0,
       partyMembers,
       minimapBlips: blips,
       botEmoticons,
@@ -2740,28 +4137,28 @@ export class GameEngine {
     });
   }
 
-  private castBossTelegraphSkill(boss: ActiveMonster): void {
+  private castBossTelegraphSkill(boss: ActiveMonster, targetPos: THREE.Vector3): void {
     const roll = Math.random();
     const isPhase2 = boss.phase === 2;
     const damageRatio = isPhase2 ? 0.42 : 0.34;
     const bx = boss.mesh.position.x;
     const bz = boss.mesh.position.z;
-    const px = this.playerPos.x;
-    const pz = this.playerPos.z;
+    const tx = targetPos.x + (Math.random() - 0.5) * 3.5;
+    const tz = targetPos.z + (Math.random() - 0.5) * 3.5;
 
     if (roll < 0.36) {
-      // 1. Hellfire Meteor Circle on Player
+      // 1. Hellfire Meteor Circle around boss's target area (not locked onto player)
       const radius = isPhase2 ? 6.6 : 5.6;
       const duration = isPhase2 ? 1.9 : 2.25;
-      this.vfx.spawnBossCircleTelegraph(px, pz, radius, duration);
+      this.vfx.spawnBossCircleTelegraph(tx, tz, radius, duration);
       this.pendingBossSkills.push({
         id: `bs_${Date.now()}_${Math.random()}`,
         bossUid: boss.uid,
         bossName: boss.name,
         skillName: 'Hellfire Meteor (อุกกาบาตเพลิง)',
         shape: 'circle',
-        x: px,
-        z: pz,
+        x: tx,
+        z: tz,
         radius,
         yaw: 0,
         width: 0,
@@ -2772,8 +4169,8 @@ export class GameEngine {
         color: '#ef4444',
       });
     } else if (roll < 0.7) {
-      // 2. Shadow Charge Line Telegraph aimed at player
-      const yaw = Math.atan2(px - bx, pz - bz);
+      // 2. Shadow Charge Line Telegraph aimed toward boss's current target
+      const yaw = Math.atan2(tx - bx, tz - bz);
       const width = 3.8;
       const length = 17;
       const duration = isPhase2 ? 1.65 : 1.95;
@@ -2804,8 +4201,8 @@ export class GameEngine {
         [-5.4, 3.2],
       ];
       offsets.forEach(([ox, oz]) => {
-        const cx = px + ox;
-        const cz = pz + oz;
+        const cx = tx + ox;
+        const cz = tz + oz;
         this.vfx.spawnBossCircleTelegraph(cx, cz, 4.2, duration);
         this.pendingBossSkills.push({
           id: `bs_${Date.now()}_${Math.random()}`,
@@ -2849,6 +4246,7 @@ export class GameEngine {
       this.broadcastChannel.close();
     }
     this.vfx.dispose();
+    this.composer?.dispose();
     disposeObject3D(this.scene);
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
