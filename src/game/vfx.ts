@@ -101,6 +101,7 @@ export class VfxManager {
     g.position.set(pos.x, 1.05, pos.z);
     g.rotation.y = yaw;
 
+    const tiltZ = (Math.random() - 0.5) * 0.65;
     const arcMat = new THREE.MeshBasicMaterial({
       color: isCrit ? '#ff6b00' : color,
       transparent: true,
@@ -110,12 +111,29 @@ export class VfxManager {
       depthWrite: false,
     });
     const arc = new THREE.Mesh(
-      new THREE.RingGeometry(0.85, isCrit ? 1.85 : 1.45, 20, 1, -Math.PI * 0.45, Math.PI * 0.9),
+      new THREE.RingGeometry(0.85, isCrit ? 1.95 : 1.52, 24, 1, -Math.PI * 0.48, Math.PI * 0.96),
       arcMat
     );
     arc.rotation.x = Math.PI / 2;
-    arc.rotation.z = (Math.random() - 0.5) * 0.6;
-    g.add(arc);
+    arc.rotation.z = tiltZ;
+
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.9 * opacityMul,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const coreArc = new THREE.Mesh(
+      new THREE.RingGeometry(1.18, isCrit ? 1.68 : 1.38, 22, 1, -Math.PI * 0.42, Math.PI * 0.84),
+      coreMat
+    );
+    coreArc.rotation.x = Math.PI / 2;
+    coreArc.rotation.z = tiltZ;
+    coreArc.position.y = 0.02;
+
+    g.add(arc, coreArc);
 
     if (isCrit) {
       const sparkMat = new THREE.MeshBasicMaterial({
@@ -133,10 +151,12 @@ export class VfxManager {
       }
     }
 
-    this.addFx(g, 0.28, (_dt, p) => {
-      const s = 0.85 + p * 0.65;
+    this.addFx(g, 0.3, (dt, p) => {
+      const s = 0.85 + p * 0.68;
       g.scale.setScalar(s);
+      g.rotation.y += dt * 2.4;
       arcMat.opacity = (1 - p) * opacityMul;
+      coreMat.opacity = Math.max(0, 1 - p * 1.35) * opacityMul;
     });
   }
 
@@ -280,17 +300,23 @@ export class VfxManager {
     tip.position.z = 0.64;
 
     const trailMat = new THREE.MeshBasicMaterial({
-      color: elementColor || (isCrit ? '#fbbf24' : '#10b981'),
+      color: elementColor || (isCrit ? '#fbbf24' : '#34d399'),
       transparent: true,
-      opacity: 0.6 * opacityMul,
+      opacity: 0.72 * opacityMul,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    const trail = new THREE.Mesh(new THREE.ConeGeometry(0.14, 1.35, 6), trailMat);
+    const trail = new THREE.Mesh(new THREE.ConeGeometry(0.16, 1.95, 6), trailMat);
     trail.rotation.x = -Math.PI / 2;
-    trail.position.z = -0.65;
+    trail.position.z = -0.95;
 
-    arrowGroup.add(shaft, tip, trail);
+    const windRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.24, 0.03, 6, 16),
+      trailMat
+    );
+    windRing.position.z = 0.22;
+
+    arrowGroup.add(shaft, tip, trail, windRing);
     g.add(arrowGroup);
 
     const burstMat = new THREE.MeshBasicMaterial({
@@ -428,7 +454,18 @@ export class VfxManager {
     const shock = new THREE.Mesh(new THREE.RingGeometry(0.4, isSkill ? 2.4 : 1.2, 24), shockMat);
     shock.rotation.x = -Math.PI / 2;
     shock.position.set(targetPos.x, 0.14, targetPos.z);
-    g.add(boom, shock);
+    const castMat = new THREE.MeshBasicMaterial({
+      map: this.getCircleTex('#fb923c'),
+      transparent: true,
+      opacity: 0.85 * opacityMul,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const castCircle = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 2.4), castMat);
+    castCircle.rotation.x = -Math.PI / 2;
+    castCircle.position.set(startX, 0.06, startZ);
+
+    g.add(boom, shock, castCircle);
 
     this.addFx(g, isSkill ? 0.58 : 0.42, (dt, p) => {
       const flyP = Math.min(1, p * 1.75);
@@ -437,6 +474,8 @@ export class VfxManager {
       fireball.position.y = THREE.MathUtils.lerp(1.25, 0.85, flyP) + Math.sin(flyP * Math.PI) * 0.45;
       shell.rotation.x += dt * 8;
       shell.rotation.y += dt * 9;
+      castCircle.rotation.z += dt * 3.5;
+      castMat.opacity = Math.max(0, 1 - p * 2.2) * 0.85 * opacityMul;
 
       if (flyP >= 0.95) {
         const bp = Math.min(1, (p - 0.54) / 0.46);
@@ -755,42 +794,84 @@ export class VfxManager {
     g.position.set(x, 0.06, z);
 
     const outerMat = new THREE.MeshBasicMaterial({
-      color: '#ef4444',
+      color: '#ff2e2e',
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.95,
       side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    const outerRing = new THREE.Mesh(new THREE.RingGeometry(radius - 0.25, radius, 40), outerMat);
+    const outerRing = new THREE.Mesh(new THREE.RingGeometry(radius - 0.3, radius, 48), outerMat);
     outerRing.rotation.x = -Math.PI / 2;
 
     const baseFillMat = new THREE.MeshBasicMaterial({
       color: '#dc2626',
       transparent: true,
-      opacity: 0.18,
+      opacity: 0.24,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const baseFill = new THREE.Mesh(new THREE.CircleGeometry(radius, 40), baseFillMat);
+    const baseFill = new THREE.Mesh(new THREE.CircleGeometry(radius, 48), baseFillMat);
     baseFill.rotation.x = -Math.PI / 2;
+
+    const runeMat = new THREE.MeshBasicMaterial({
+      map: this.getCircleTex('#ef4444'),
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const runeCircle = new THREE.Mesh(new THREE.PlaneGeometry(radius * 1.92, radius * 1.92), runeMat);
+    runeCircle.rotation.x = -Math.PI / 2;
+    runeCircle.position.y = 0.015;
 
     const chargeMat = new THREE.MeshBasicMaterial({
       color: '#f97316',
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.45,
       side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    const chargeDisk = new THREE.Mesh(new THREE.CircleGeometry(radius, 40), chargeMat);
+    const chargeDisk = new THREE.Mesh(new THREE.CircleGeometry(radius, 48), chargeMat);
     chargeDisk.rotation.x = -Math.PI / 2;
-    chargeDisk.position.y = 0.01;
+    chargeDisk.position.y = 0.02;
     chargeDisk.scale.setScalar(0.05);
 
-    g.add(baseFill, chargeDisk, outerRing);
-    this.addFx(g, duration, (_dt, p) => {
+    // Rising crimson danger embers swirling around the AoE perimeter
+    const sparks: { mesh: THREE.Mesh; angle: number; speed: number }[] = [];
+    for (let i = 0; i < 6; i++) {
+      const sm = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? '#fbbf24' : '#ef4444',
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const spark = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), sm);
+      const a = (i / 6) * Math.PI * 2;
+      spark.position.set(Math.cos(a) * radius * 0.92, 0.3, Math.sin(a) * radius * 0.92);
+      g.add(spark);
+      sparks.push({ mesh: spark, angle: a, speed: 1.8 + (i % 3) * 0.4 });
+    }
+
+    g.add(baseFill, runeCircle, chargeDisk, outerRing);
+    this.addFx(g, duration, (dt, p) => {
       chargeDisk.scale.setScalar(Math.max(0.05, p));
-      outerMat.opacity = 0.7 + Math.sin(p * 24) * 0.25;
-      chargeMat.opacity = 0.25 + p * 0.35;
+      runeCircle.rotation.z += dt * 1.4;
+      outerMat.opacity = 0.72 + Math.sin(p * 26) * 0.25;
+      runeMat.opacity = 0.6 + Math.sin(p * 18) * 0.28;
+      chargeMat.opacity = 0.22 + p * 0.4;
+      sparks.forEach((s, idx) => {
+        s.angle += dt * s.speed;
+        const r = radius * (0.94 - p * 0.14);
+        s.mesh.position.set(
+          Math.cos(s.angle) * r,
+          0.25 + ((p * 2.2 + idx * 0.3) % 1) * 1.6,
+          Math.sin(s.angle) * r
+        );
+        s.mesh.rotation.y += dt * 6;
+      });
     });
   }
 
@@ -863,10 +944,10 @@ export class VfxManager {
       depthWrite: false,
     });
     const pillar = new THREE.Mesh(
-      new THREE.CylinderGeometry(radius * 0.45, radius * 0.7, 11, 20, 1, true),
+      new THREE.CylinderGeometry(radius * 0.45, radius * 0.78, 12.5, 22, 1, true),
       blastMat
     );
-    pillar.position.y = 5.5;
+    pillar.position.y = 6.0;
 
     const ringMat = new THREE.MeshBasicMaterial({
       color: '#fde047',
@@ -876,15 +957,45 @@ export class VfxManager {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.6, radius, 32), ringMat);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.6, radius, 36), ringMat);
     ring.rotation.x = -Math.PI / 2;
 
+    const debris: { mesh: THREE.Mesh; vx: number; vy: number; vz: number }[] = [];
+    for (let i = 0; i < 8; i++) {
+      const dm = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? '#fbbf24' : color,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const chunk = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), dm);
+      const ang = (i / 8) * Math.PI * 2 + Math.random() * 0.4;
+      const spd = 2.6 + Math.random() * 2.5;
+      chunk.position.set(Math.cos(ang) * 0.5, 0.4, Math.sin(ang) * 0.5);
+      g.add(chunk);
+      debris.push({
+        mesh: chunk,
+        vx: Math.cos(ang) * spd,
+        vy: 5.5 + Math.random() * 4.2,
+        vz: Math.sin(ang) * spd,
+      });
+    }
+
     g.add(pillar, ring);
-    this.addFx(g, 0.72, (_dt, p) => {
-      ring.scale.setScalar(0.5 + p * 0.9);
-      pillar.scale.set(1 - p * 0.35, 1 + p * 0.35, 1 - p * 0.35);
+    this.addFx(g, 0.78, (dt, p) => {
+      ring.scale.setScalar(0.5 + p * 0.95);
+      pillar.scale.set(1 - p * 0.32, 1 + p * 0.35, 1 - p * 0.32);
       blastMat.opacity = 0.92 * (1 - p);
       ringMat.opacity = 0.95 * (1 - p);
+      debris.forEach((d) => {
+        d.mesh.position.x += d.vx * dt;
+        d.mesh.position.y += d.vy * dt;
+        d.mesh.position.z += d.vz * dt;
+        d.vy -= 13.5 * dt;
+        d.mesh.rotation.x += dt * 7;
+        (d.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.95;
+      });
     });
   }
 
@@ -1213,6 +1324,144 @@ export class VfxManager {
       g.rotation.y += dt * 18;
       g.scale.setScalar(0.85 + p * 0.55);
       ringMat.opacity = (1 - p) * 0.9 * opacityMul;
+    });
+  }
+
+  public spawnEarthSpikes(
+    center: THREE.Vector3,
+    radius = 5.5,
+    color = '#d97706',
+    opacityMul = 1
+  ): void {
+    const g = new THREE.Group();
+    g.position.set(center.x, 0.05, center.z);
+
+    const ringMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.85 * opacityMul,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(radius * 0.45, radius, 24), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    g.add(ring);
+
+    const spikes: THREE.Mesh[] = [];
+    const spikeMat = new THREE.MeshStandardMaterial({
+      color,
+      emissive: color,
+      emissiveIntensity: 0.45,
+      roughness: 0.65,
+      transparent: true,
+      opacity: 0.95 * opacityMul,
+    });
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const dist = i === 0 ? 0.3 : radius * 0.55;
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.42, 2.4, 5), spikeMat);
+      spike.position.set(Math.cos(a) * dist, -0.6, Math.sin(a) * dist);
+      spike.rotation.z = Math.cos(a) * 0.14;
+      spike.rotation.x = -Math.sin(a) * 0.14;
+      g.add(spike);
+      spikes.push(spike);
+    }
+
+    this.addFx(g, 0.72, (_dt, p) => {
+      const rise = p < 0.25 ? p / 0.25 : 1 - (p - 0.25) / 0.75;
+      spikes.forEach((sp, idx) => {
+        sp.position.y = -0.8 + rise * (1.8 + (idx % 2) * 0.4);
+      });
+      ringMat.opacity = (1 - p) * 0.85 * opacityMul;
+      spikeMat.opacity = (1 - p) * 0.95 * opacityMul;
+    });
+  }
+
+  public spawnPoisonNova(
+    center: THREE.Vector3,
+    radius = 5.5,
+    color = '#a855f7',
+    opacityMul = 1
+  ): void {
+    const g = new THREE.Group();
+    g.position.set(center.x, 0.1, center.z);
+
+    const circleMat = new THREE.MeshBasicMaterial({
+      map: this.getCircleTex(color),
+      transparent: true,
+      opacity: 0.92 * opacityMul,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const circle = new THREE.Mesh(new THREE.PlaneGeometry(radius * 2, radius * 2), circleMat);
+    circle.rotation.x = -Math.PI / 2;
+    g.add(circle);
+
+    const orbs: THREE.Mesh[] = [];
+    for (let i = 0; i < 6; i++) {
+      const om = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? '#c084fc' : '#4ade80',
+        transparent: true,
+        opacity: 0.9 * opacityMul,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const orb = new THREE.Mesh(new THREE.SphereGeometry(0.28, 8, 8), om);
+      const a = (i / 6) * Math.PI * 2;
+      orb.position.set(Math.cos(a) * 0.6, 0.75, Math.sin(a) * 0.6);
+      g.add(orb);
+      orbs.push(orb);
+    }
+
+    this.addFx(g, 0.82, (dt, p) => {
+      circle.rotation.z += dt * 3;
+      circleMat.opacity = (1 - p) * 0.92 * opacityMul;
+      orbs.forEach((o, idx) => {
+        const a = (idx / 6) * Math.PI * 2 + p * 4;
+        const dist = 0.6 + p * radius * 0.9;
+        o.position.set(Math.cos(a) * dist, 0.75 + Math.sin(p * Math.PI) * 0.9, Math.sin(a) * dist);
+        (o.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.9 * opacityMul;
+      });
+    });
+  }
+
+  public spawnSanctuaryZone(
+    center: THREE.Vector3,
+    radius = 6.2,
+    color = '#4ade80',
+    opacityMul = 1
+  ): void {
+    const g = new THREE.Group();
+    g.position.set(center.x, 0.1, center.z);
+
+    const circleMat = new THREE.MeshBasicMaterial({
+      map: this.getCircleTex(color),
+      transparent: true,
+      opacity: 0.9 * opacityMul,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const circle = new THREE.Mesh(new THREE.PlaneGeometry(radius * 2, radius * 2), circleMat);
+    circle.rotation.x = -Math.PI / 2;
+    g.add(circle);
+
+    const crossMat = new THREE.MeshBasicMaterial({
+      color: '#fef08a',
+      transparent: true,
+      opacity: 0.88 * opacityMul,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const pillar = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.5, 8, 16, 1, true), crossMat);
+    pillar.position.y = 4;
+    g.add(pillar);
+
+    this.addFx(g, 1.1, (dt, p) => {
+      circle.rotation.z -= dt * 1.8;
+      const fade = p > 0.65 ? (1 - p) / 0.35 : 1;
+      circleMat.opacity = 0.9 * fade * opacityMul;
+      crossMat.opacity = 0.88 * fade * opacityMul;
     });
   }
 }

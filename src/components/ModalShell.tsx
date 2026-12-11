@@ -19,7 +19,10 @@ export type ActiveModal =
   | 'pets_mounts'
   | 'daily_gacha'
   | 'leveling_guide'
-  | 'handbook';
+  | 'handbook'
+  | 'guild_war'
+  | 'guild_war_result'
+  | 'element_table';
 
 interface ModalShellProps {
   title: string;

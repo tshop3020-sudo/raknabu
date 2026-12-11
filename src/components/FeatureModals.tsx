@@ -3,7 +3,10 @@ import {
   Award,
   BookOpen,
   CalendarCheck,
+  Castle,
   Check,
+  Clock,
+  Coins,
   Compass,
   Crown,
   Gift,
@@ -11,8 +14,12 @@ import {
   Layers,
   MapPin,
   Navigation,
+  RotateCcw,
+  Shield,
   Sparkles,
+  Swords,
   Ticket,
+  Trophy,
   Zap,
 } from 'lucide-react';
 import {
@@ -21,6 +28,8 @@ import {
   ELEMENT_INFO,
   GACHA_POOL,
   getJobDisplayTitle,
+  getSkillKeyLabel,
+  GUILD_WAR_SHOP,
   ITEM_CATALOG,
   JOB_INFO,
   LEVELING_GUIDES,
@@ -29,7 +38,7 @@ import {
   PETS,
   SKILLS_BY_JOB,
 } from '../game/data';
-import { GameItem, MapId, MountId, PetId, SaveState } from '../game/types';
+import { GameItem, GuildWarSummary, JobClass, MapId, MountId, PetId, SaveState } from '../game/types';
 import { ActiveModal, ModalShell } from './ModalShell';
 
 interface FeatureModalsProps {
@@ -49,6 +58,11 @@ interface FeatureModalsProps {
   onClaimDailyQuest: (dqId: string) => void;
   onPullGacha: (useTicket: boolean) => void;
   lastGachaReward: { item: Omit<GameItem, 'quantity'>; label: string } | null;
+  guildWarResult?: GuildWarSummary | null;
+  onEnterGuildWar?: () => void;
+  onBuyGuildWarItem?: (shopId: string) => void;
+  onExitGuildWarToTown?: () => void;
+  onSwitchJob?: (job: JobClass) => void;
 }
 
 export const FeatureModals: React.FC<FeatureModalsProps> = ({
@@ -68,8 +82,284 @@ export const FeatureModals: React.FC<FeatureModalsProps> = ({
   onClaimDailyQuest,
   onPullGacha,
   lastGachaReward,
+  guildWarResult,
+  onEnterGuildWar,
+  onBuyGuildWarItem,
+  onExitGuildWarToTown,
+  onSwitchJob,
 }) => {
   const [hbTab, setHbTab] = useState<'monsters' | 'gear' | 'cards'>('monsters');
+
+  if (modal === 'guild_war') {
+    const coins = saveState.guildWarCoins ?? 0;
+    const wins = saveState.guildWarWins ?? 0;
+    const isLord = Boolean(saveState.isCastleLord);
+    return (
+      <ModalShell
+        onClose={onClose}
+        title="กิลด์วอร์ชิงปราสาท (War of Emperium)"
+        icon={<Castle className="w-5 h-5" />}
+        maxWidth="max-w-4xl"
+      >
+        <div className="flex flex-col gap-4">
+          {/* Castle Lord Status Banner */}
+          <div className="bg-gradient-to-r from-rose-950/75 via-amber-950/55 to-slate-900 border border-amber-400/50 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-base font-extrabold text-amber-300 flex items-center gap-1.5">
+                  <Crown className="w-5 h-5 text-amber-400" />
+                  {isLord ? 'สถานะปัจจุบัน: 👑 เจ้าปราสาท (Castle Lord)' : 'สถานะปัจจุบัน: ผู้ท้าชิงปราสาท'}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-950/80 border border-slate-700 text-[11px] font-mono-num text-emerald-300">
+                  ชนะสะสม {wins} ครั้ง
+                </span>
+              </div>
+              <div className="text-xs text-slate-200 leading-relaxed">
+                บุกฝ่าด่านป้อมปราการ 5 ด่าน ปะทะกองทัพกิลด์ป้องกัน 50 คน (3 vs 50) และทำลาย{' '}
+                <span className="font-bold text-amber-300">หินกิลด์ Emperium</span> ภายในเวลา 8 นาที!
+              </div>
+              <div className="text-[11px] text-amber-200/90 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>
+                  บัฟเจ้าปราสาท: <span className="font-bold">+150 ATK/MATK · +1,400 HP · +8% Boss DMG</span>{' '}
+                  {isLord ? '(กำลังเปิดใช้งานถาวร!)' : '(ปลดล็อกทันทีเมื่อตีหินแตกครั้งแรก)'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0">
+              <div className="px-3 py-1.5 rounded-lg bg-slate-950/85 border border-amber-400/40 flex items-center justify-center gap-1.5 font-mono-num text-xs font-bold text-amber-300">
+                <Coins className="w-4 h-4 text-amber-400" />
+                <span>เหรียญกิลด์วอร์: {coins.toLocaleString()}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onEnterGuildWar?.();
+                  onClose();
+                }}
+                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 via-orange-500 to-amber-500 hover:brightness-110 text-white font-extrabold text-xs shadow-lg flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Swords className="w-4 h-4" />
+                เข้าสู่สนามรบชิงปราสาททันที
+              </button>
+            </div>
+          </div>
+
+          {/* Rules & Rewards Overview */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-700/80">
+              <div className="font-bold text-sky-300 flex items-center gap-1.5">
+                <Shield className="w-4 h-4" />
+                1. พังป้อมหน้าด่าน 5 จุด
+              </div>
+              <p className="text-slate-300 mt-1 leading-relaxed">
+                หินกิลด์มีเกราะป้องกัน 95% จนกว่าจะทำลายป้อมปราการทั้ง 5 จุดตลอดแนวปราสาทสำเร็จ
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-700/80">
+              <div className="font-bold text-rose-300 flex items-center gap-1.5">
+                <Swords className="w-4 h-4" />
+                2. 3 vs 50 กิลด์ป้องกันสุดโหด
+              </div>
+              <p className="text-slate-300 mt-1 leading-relaxed">
+                ปาร์ตี้ 3 คนของคุณต้องฝ่ากองทัพกิลด์ป้องกัน 50 คนที่ใช้สกิลแรงและ Priest คอยฮีล!
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-700/80">
+              <div className="font-bold text-amber-300 flex items-center gap-1.5">
+                <Trophy className="w-4 h-4" />
+                3. หีบสมบัติเจ้าปราสาท
+              </div>
+              <p className="text-slate-300 mt-1 leading-relaxed">
+                ชนะรับ Zeny มหาศาล, แร่ตีบวก x3, Yggdrasil x2, เหรียญ WoE และลุ้นของบอสแรร์ 25%!
+              </p>
+            </div>
+          </div>
+
+          {/* Guild War Coin Exchange Shop */}
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                <Coins className="w-4 h-4" />
+                ร้านค้าแลกเหรียญกิลด์วอร์ (Guild War Treasury)
+              </div>
+              <div className="text-xs font-mono-num text-slate-300">
+                เหรียญคงเหลือ: <span className="font-bold text-amber-300">{coins}</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {GUILD_WAR_SHOP.map((entry) => {
+                const tpl = ITEM_CATALOG[entry.itemId];
+                if (!tpl) return null;
+                const canAfford = coins >= entry.costCoins;
+                const borderClass =
+                  tpl.rarity === 'mvp'
+                    ? 'border-amber-400/70 bg-amber-500/10'
+                    : tpl.rarity === 'rare'
+                      ? 'border-purple-400/50 bg-slate-900/90'
+                      : 'border-slate-700 bg-slate-900/85';
+                return (
+                  <div
+                    key={entry.id}
+                    className={`p-3 rounded-xl border ${borderClass} flex flex-col justify-between gap-2.5`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-xs text-white truncate">{tpl.thaiName}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-950/90 text-[10px] font-bold text-amber-300 shrink-0">
+                          {entry.tag}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-300 mt-1 leading-relaxed">
+                        {tpl.description}
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800">
+                      <span className="font-mono-num text-xs font-bold text-amber-300 flex items-center gap-1">
+                        <Coins className="w-3.5 h-3.5" />
+                        {entry.costCoins} เหรียญ
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!canAfford}
+                        onClick={() => onBuyGuildWarItem?.(entry.id)}
+                        className={`px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                          canAfford
+                            ? 'ro-btn-gold'
+                            : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                        }`}
+                      >
+                        แลกเปลี่ยน
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </ModalShell>
+    );
+  }
+
+  if (modal === 'guild_war_result' && guildWarResult) {
+    const mins = Math.floor(guildWarResult.timeUsedSec / 60);
+    const secs = guildWarResult.timeUsedSec % 60;
+    const timeLabel = `${mins} นาที ${secs} วินาที`;
+    return (
+      <ModalShell
+        onClose={onClose}
+        title={
+          guildWarResult.won
+            ? '🏆 ยึดครองปราสาทสำเร็จ! (War of Emperium Victory)'
+            : '⏳ จบศึกชิงปราสาท (War of Emperium)'
+        }
+        icon={<Trophy className="w-5 h-5" />}
+        maxWidth="max-w-2xl"
+      >
+        <div className="flex flex-col gap-4">
+          <div
+            className={`p-4 rounded-xl border ${
+              guildWarResult.won
+                ? 'bg-gradient-to-r from-amber-500/20 via-orange-500/15 to-slate-900 border-amber-400'
+                : 'bg-slate-900/90 border-rose-500/60'
+            }`}
+          >
+            <div className="text-lg font-extrabold text-white flex items-center gap-2">
+              <Crown className={`w-6 h-6 ${guildWarResult.won ? 'text-amber-400' : 'text-slate-400'}`} />
+              {guildWarResult.won
+                ? 'หินกิลด์ Emperium แตกกระจายแล้ว! กิลด์ของคุณครองปราสาท!'
+                : 'หมดเวลา 8 นาที — กิลด์ป้องกันรักษาปราสาทไว้ได้'}
+            </div>
+            {guildWarResult.firstCapture && (
+              <div className="mt-2 px-3 py-2 rounded-lg bg-amber-400/20 border border-amber-300 text-xs font-extrabold text-amber-200 flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
+                ปลดล็อกฉายา "👑 เจ้าปราสาท" และออร่าทองคำถาวร (+150 ATK/MATK, +1,200 HP, +8% Boss DMG)!
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-700">
+              <div className="text-[11px] text-slate-400 flex items-center justify-center gap-1">
+                <Clock className="w-3.5 h-3.5" /> เวลาที่ใช้
+              </div>
+              <div className="text-xs font-bold text-white font-mono-num mt-1">{timeLabel}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-700">
+              <div className="text-[11px] text-slate-400">กำจัดฝ่ายรับ</div>
+              <div className="text-sm font-extrabold text-rose-300 font-mono-num mt-1">
+                {guildWarResult.defendersDefeated} คน
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-700">
+              <div className="text-[11px] text-slate-400">เหรียญ WoE</div>
+              <div className="text-sm font-extrabold text-amber-300 font-mono-num mt-1">
+                +{guildWarResult.coinsEarned}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-700">
+              <div className="text-[11px] text-slate-400">Zeny รางวัล</div>
+              <div className="text-sm font-extrabold text-emerald-300 font-mono-num mt-1">
+                +{guildWarResult.zenyEarned.toLocaleString()}z
+              </div>
+            </div>
+          </div>
+
+          {guildWarResult.bonusItems.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-slate-900/90 border border-amber-400/40">
+              <div className="text-xs font-bold text-amber-300 mb-2 flex items-center gap-1.5">
+                <Gift className="w-4 h-4" />
+                ของรางวัลจากหีบสมบัติปราสาท (เก็บเข้ากระเป๋าแล้ว)
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {guildWarResult.bonusItems.map((it, idx) => (
+                  <span
+                    key={`${it.itemId}-${idx}`}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-bold ${
+                      it.rarity === 'mvp'
+                        ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                        : it.rarity === 'rare'
+                          ? 'bg-purple-500/20 border-purple-400 text-purple-200'
+                          : 'bg-slate-800 border-slate-600 text-emerald-300'
+                    }`}
+                  >
+                    {it.thaiName}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                onExitGuildWarToTown?.();
+                onClose();
+              }}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+            >
+              กลับเมือง Prontera
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onEnterGuildWar?.();
+                onClose();
+              }}
+              className="ro-btn-gold px-5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              บุกปราสาทอีกครั้ง
+            </button>
+          </div>
+        </div>
+      </ModalShell>
+    );
+  }
 
   if (modal === 'class_change') {
     const job = saveState.customization.job;
@@ -132,7 +422,7 @@ export const FeatureModals: React.FC<FeatureModalsProps> = ({
                   <li>• รับแต้มสเตตัสทันที +20 Stat Points</li>
                   {tier2Skill && (
                     <li className="text-amber-300">
-                      • ปลดล็อกสกิล [Q]: {tier2Skill.thaiName}
+                      • ปลดล็อกสกิล [{getSkillKeyLabel(tier2Skill.hotkey)}]: {tier2Skill.thaiName}
                     </li>
                   )}
                 </ul>
@@ -185,7 +475,7 @@ export const FeatureModals: React.FC<FeatureModalsProps> = ({
                   <li>• อาวุธ, การ์ด, ปีก, สัตว์เลี้ยง, หอคอย และสมุดสะสมอยู่ครบ 100%</li>
                   {tier3Skill && (
                     <li className="text-amber-300">
-                      • ปลดล็อกท่าไม้ตาย [E]: {tier3Skill.thaiName}
+                      • ปลดล็อกท่าไม้ตาย [{getSkillKeyLabel(tier3Skill.hotkey)}] และสกิลเสริม [R]/[F]!
                     </li>
                   )}
                 </ul>
@@ -204,6 +494,50 @@ export const FeatureModals: React.FC<FeatureModalsProps> = ({
                   ? `จุติเป็น ${info.tier3Name} ทันที!`
                   : `ต้องการ Base Lv.60 (${saveState.baseLv}/60) · Job Lv.30 (${saveState.jobLv}/30)`}
               </button>
+            </div>
+          </div>
+
+          {/* Instant 6-Class Job Switcher */}
+          <div className="bg-slate-900/85 border border-sky-400/40 rounded-xl p-4 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="text-xs font-bold text-sky-300 flex items-center gap-1.5">
+                <Zap className="w-4 h-4" />
+                สลับสายอาชีพทันที (Switch Job — คงเลเวล คลาส และของในกระเป๋าทั้งหมด)
+              </div>
+              <span className="text-[11px] text-slate-400">ลองเล่นสายใหม่ได้ตลอดเวลา</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {(['swordsman', 'archer', 'mage', 'priest', 'monk', 'assassin'] as JobClass[]).map((jKey) => {
+                const jInfo = JOB_INFO[jKey];
+                const isCur = job === jKey;
+                return (
+                  <button
+                    key={jKey}
+                    type="button"
+                    disabled={isCur}
+                    onClick={() => onSwitchJob?.(jKey)}
+                    className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                      isCur
+                        ? 'bg-amber-500/20 border-amber-400 text-white cursor-default'
+                        : 'bg-slate-950/75 border-slate-700 hover:border-sky-400 text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-xs font-bold">
+                      <span style={{ color: jInfo.accent }}>
+                        {getJobDisplayTitle(jKey, tier)}
+                      </span>
+                      {isCur && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-400/25 text-amber-200 text-[9px]">
+                          ใช้อยู่
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 line-clamp-2">
+                      {jInfo.summary}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -620,7 +954,11 @@ export const FeatureModals: React.FC<FeatureModalsProps> = ({
   const hb = saveState.handbook;
   const hbBonuses = computeHandbookBonuses(hb);
   const allGear = Object.values(ITEM_CATALOG).filter(
-    (it) => it.category === 'weapon' || it.category === 'headgear' || it.category === 'wing'
+    (it) =>
+      it.category === 'weapon' ||
+      it.category === 'armor' ||
+      it.category === 'headgear' ||
+      it.category === 'wing'
   );
   const allCards = Object.values(ITEM_CATALOG).filter((it) => it.category === 'card');
 
@@ -646,7 +984,7 @@ export const FeatureModals: React.FC<FeatureModalsProps> = ({
             {(
               [
                 ['monsters', 'มอนสเตอร์ & บอส'],
-                ['gear', 'อาวุธ/หมวก/ปีก'],
+                ['gear', 'อาวุธ/เกราะ/แฟชั่น'],
                 ['cards', 'การ์ดสะสม'],
               ] as const
             ).map(([k, label]) => (

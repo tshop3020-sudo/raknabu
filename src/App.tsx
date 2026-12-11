@@ -11,6 +11,7 @@ import {
   calcMaxJobExp,
   createInitialSaveState,
   getTodayDateKey,
+  ITEM_CATALOG,
   SAVE_STORAGE_KEY,
   SKILLS_BY_JOB,
 } from './game/data';
@@ -74,8 +75,18 @@ export default function App() {
           const jobTier = parsed.jobTier ?? 1;
           const rebirthCount = parsed.rebirthCount ?? 0;
 
+          const baseInv = Array.isArray(parsed.inventory) ? [...parsed.inventory] : [];
+          const hasArmor = baseInv.some((it) => it.category === 'armor');
+          if (!hasArmor && ITEM_CATALOG.cotton_shirt) {
+            baseInv.push({ ...ITEM_CATALOG.cotton_shirt, quantity: 1, refine: 0 });
+          }
+          const firstArmor = baseInv.find((it) => it.category === 'armor');
+          const equippedArmorId = parsed.equippedArmorId ?? firstArmor?.id ?? 'cotton_shirt';
+
           setSavedGame({
             ...parsed,
+            inventory: baseInv,
+            equippedArmorId,
             jobTier,
             rebirthCount,
             maxExp: calcMaxExp(parsed.baseLv || 1, rebirthCount),
@@ -95,6 +106,9 @@ export default function App() {
             towerFloor: parsed.towerFloor ?? 1,
             bestTowerFloor: parsed.bestTowerFloor ?? 1,
             gachaTickets: parsed.gachaTickets ?? 2,
+            guildWarCoins: parsed.guildWarCoins ?? 0,
+            guildWarWins: parsed.guildWarWins ?? 0,
+            isCastleLord: Boolean(parsed.isCastleLord),
             dailyQuests: sameDay
               ? parsed.dailyQuests
               : { dateKey: todayKey, progress: {}, claimed: {} },

@@ -8,8 +8,10 @@ import {
   calcMaxExp,
   calcMaxJobExp,
   computeDerivedStats,
+  DEBUFF_META,
   ELEMENT_INFO,
   ITEM_CATALOG,
+  JOB_INFO,
   MAPS,
   MONSTERS,
   NPCS,
@@ -22,6 +24,7 @@ import {
   ArticulatedCharacter,
   buildArchedBridge,
   buildCharacterMesh,
+  buildDistantHill,
   buildFantasyTree,
   buildFlowerBush,
   buildLanternPost,
@@ -35,20 +38,28 @@ import {
   buildPronteraFountain,
   buildRockCluster,
   buildStoneArchRuin,
+  buildVillageTower,
   buildWarpPortal,
+  buildWindmill,
+  buildWoodenFence,
 } from './models';
-import { createGroundTexture, createWaterTexture } from './textures';
+import { createDirtPathTexture, createGroundTexture, createWaterTexture } from './textures';
 import {
+  ActiveBuffInfo,
+  ActiveDebuffInfo,
   AutoBattleMode,
   CharacterCustomization,
   ChatMessage,
   CoreStats,
+  DebuffType,
   ElementType,
   FloatingDamage,
   GameItem,
   GameSettings,
+  GuildWarSummary,
   HeadgearId,
   JobClass,
+  JobTier,
   MapId,
   MinimapBlip,
   MountId,
@@ -58,6 +69,8 @@ import {
   PetId,
   QuestProgress,
   SaveState,
+  SkillBuffType,
+  WingId,
 } from './types';
 import { disposeObject3D, VfxManager } from './vfx';
 
@@ -105,6 +118,10 @@ interface ActiveMonster {
   skillCd: number;
   fightTime: number;
   phase: number;
+  isWoeDefender?: boolean;
+  defenderJob?: JobClass;
+  defenderChar?: ArticulatedCharacter;
+  defenderSkillCd?: number;
 }
 
 interface PendingBossSkill {
@@ -154,6 +171,7 @@ interface ActiveBot {
   targetZ: number;
   waitTimer: number;
   attackCd: number;
+  skillCd: number;
   emoticonTimer: number;
 }
 
@@ -192,6 +210,7 @@ export interface EngineCallbacks {
   onFloatingDamage: (dmg: FloatingDamage) => void;
   onMvpBanner: (winnerName: string, bossName: string) => void;
   onMvpResult: (summary: MvpResultSummary) => void;
+  onGuildWarResult?: (summary: GuildWarSummary) => void;
   onChat: (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => void;
   onOpenNpc: (npcId: string) => void;
   onLootItem: (itemId: string, zeny: number) => void;
@@ -230,6 +249,8 @@ export interface HudSnapshot {
   } | null;
   skillCooldowns: Record<string, number>;
   blessingTimer: number;
+  activeBuffs: ActiveBuffInfo[];
+  debuffs: ActiveDebuffInfo[];
   timeOfDayLabel: string;
   instanceWave: number;
   instanceMaxWaves: number;
@@ -267,6 +288,17 @@ export interface HudSnapshot {
     maxHp: number;
     phase: number;
     fightTimeSec: number;
+  } | null;
+  guildWar?: {
+    active: boolean;
+    timeRemainingSec: number;
+    gatesRemaining: number;
+    totalGates: number;
+    emperiumHp: number;
+    emperiumMaxHp: number;
+    defendersAlive: number;
+    defendersDefeated: number;
+    castleConquered: boolean;
   } | null;
 }
 
@@ -310,6 +342,7 @@ export class GameEngine {
   private entitiesGroup = new THREE.Group();
   private waterTexture: THREE.CanvasTexture | null = null;
   private animatableProps: THREE.Object3D[] = [];
+  private windmillSails: THREE.Object3D[] = [];
   private ambientParticles: THREE.Points | null = null;
   private nightLights: THREE.PointLight[] = [];
   private obstacles: ObstacleCircle[] = [];
@@ -371,6 +404,23 @@ export class GameEngine {
 
   private skillCooldowns: Record<string, number> = {};
   private blessingTimer = 0;
+  private activeBuffTimers: Record<SkillBuffType, number> = {
+    blessing: 0,
+    endure: 0,
+    true_sight: 0,
+    energy_coat: 0,
+    kyrie: 0,
+    steel_body: 0,
+    edp: 0,
+  };
+  private playerDebuffs: Record<DebuffType, number> = {
+    curse: 0,
+    armor_break: 0,
+    bleed: 0,
+    slow: 0,
+    silence: 0,
+  };
+  private bleedTickAccum = 0;
   private slowMoTimer = 0;
   private timeCycle = 0.35; // 0..1 day-night
   private instanceWave = 0;
@@ -387,6 +437,11 @@ export class GameEngine {
   private portalCooldown = 0;
   private inCombatTimer = 0;
   private aiPartyEnabled = false;
+  private woeActive = false;
+  private woeTimerSec = 300;
+  private woeDefendersDefeated = 0;
+  private woeCastleConquered = false;
+  private woeGateWarnCd = 0;
   private roomCode: string | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
   private peerId = `p_${Math.random().toString(36).slice(2, 9)}`;
@@ -425,7 +480,7 @@ export class GameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.toneMappingExposure = 0.96;
     const initW = container.clientWidth || window.innerWidth;
     const initH = container.clientHeight || window.innerHeight;
     this.renderer.setSize(initW, initH);
@@ -437,6 +492,7 @@ export class GameEngine {
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.34;
     pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(46, initW / initH, 0.5, 280);
@@ -512,10 +568,10 @@ export class GameEngine {
     this.scene.add(this.starField);
 
     // Balanced 3-Point Lighting Rig (<= 1 shadow caster)
-    this.hemiLight = new THREE.HemisphereLight('#bae6fd', '#3f6212', 0.8);
+    this.hemiLight = new THREE.HemisphereLight('#cbeafe', '#4d7c0f', 0.86);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight('#fff5db', 1.55);
+    this.sunLight = new THREE.DirectionalLight('#fff6df', 1.62);
     this.sunLight.position.set(28, 42, 24);
     this.sunLight.shadow.mapSize.set(
       initialSave.settings.quality === 'high' ? 2048 : 1024,
@@ -543,9 +599,9 @@ export class GameEngine {
       composer.addPass(new RenderPass(this.scene, this.camera));
       const bloom = new UnrealBloomPass(
         new THREE.Vector2(initW, initH),
-        initialSave.settings.quality === 'high' ? 0.34 : 0.22,
-        0.55,
-        0.86
+        initialSave.settings.quality === 'high' ? 0.22 : 0.12,
+        0.48,
+        1.16
       );
       composer.addPass(bloom);
       composer.addPass(new OutputPass());
@@ -580,7 +636,8 @@ export class GameEngine {
       this.composer.setPixelRatio(pr);
     }
     if (this.bloomPass) {
-      this.bloomPass.strength = quality === 'high' ? 0.34 : 0.2;
+      this.bloomPass.strength = quality === 'high' ? 0.22 : 0.12;
+      this.bloomPass.threshold = 1.16;
       this.bloomPass.enabled = quality !== 'low';
     }
 
@@ -622,12 +679,24 @@ export class GameEngine {
     const nextWeaponRef = next.inventory.find(
       (i) => i.id === next.equippedWeaponId
     )?.refine;
+    const prevArmorRef = this.saveState.inventory.find(
+      (i) => i.id === this.saveState.equippedArmorId
+    )?.refine;
+    const nextArmorRef = next.inventory.find(
+      (i) => i.id === next.equippedArmorId
+    )?.refine;
     const customChanged =
       JSON.stringify(this.saveState.customization) !== JSON.stringify(next.customization) ||
       this.saveState.equippedHeadgearId !== next.equippedHeadgearId ||
       this.saveState.equippedWingId !== next.equippedWingId ||
       this.saveState.equippedWeaponId !== next.equippedWeaponId ||
+      this.saveState.equippedArmorId !== next.equippedArmorId ||
       prevWeaponRef !== nextWeaponRef ||
+      prevArmorRef !== nextArmorRef ||
+      (this.saveState.jobTier ?? 1) !== (next.jobTier ?? 1) ||
+      (this.saveState.rebirthCount ?? 0) !== (next.rebirthCount ?? 0) ||
+      Boolean(this.saveState.isCastleLord) !== Boolean(next.isCastleLord);
+    const tierScaled =
       (this.saveState.jobTier ?? 1) !== (next.jobTier ?? 1) ||
       (this.saveState.rebirthCount ?? 0) !== (next.rebirthCount ?? 0);
     const companionChanged =
@@ -640,6 +709,10 @@ export class GameEngine {
       this.rebuildPlayerMesh();
     } else if (companionChanged) {
       this.rebuildPetAndMount();
+    }
+    if (tierScaled) {
+      this.rebuildBots();
+      this.rebuildAiAllies();
     }
   }
 
@@ -717,7 +790,8 @@ export class GameEngine {
       weapon?.refine ?? 0,
       Boolean(weapon?.isGoldenBoss),
       this.saveState.jobTier ?? 1,
-      this.saveState.rebirthCount ?? 0
+      this.saveState.rebirthCount ?? 0,
+      Boolean(this.saveState.isCastleLord)
     );
     this.playerChar.root.position.copy(this.playerPos);
     this.playerChar.root.rotation.y = this.playerYaw;
@@ -766,6 +840,12 @@ export class GameEngine {
     const mapDef = MAPS[mapId];
     this.saveState.mapId = mapId;
     soundEngine.setCombatMode(!mapDef.isTown);
+    this.woeActive = false;
+    this.woeCastleConquered = false;
+    this.woeGateWarnCd = 0;
+    if (mapDef.isTown) {
+      this.cleanseDebuffs(true);
+    }
 
     // Clear previous map & entities
     this.vfx.clearAll();
@@ -798,6 +878,7 @@ export class GameEngine {
     this.portals = [];
     this.obstacles = [];
     this.animatableProps = [];
+    this.windmillSails = [];
     this.ambientParticles = null;
     this.nightLights = [];
     this.targetMonsterUid = null;
@@ -828,8 +909,8 @@ export class GameEngine {
 
       // Cross cobblestone avenues (y = 0.02 to prevent Z-fighting)
       const roadMat = new THREE.MeshStandardMaterial({
-        color: '#b6ae9b',
-        roughness: 0.82,
+        color: '#827968',
+        roughness: 0.88,
       });
       const roadNS = new THREE.Mesh(new THREE.PlaneGeometry(7.5, b * 1.85), roadMat);
       roadNS.rotation.x = -Math.PI / 2;
@@ -898,15 +979,35 @@ export class GameEngine {
         this.mapGroup.add(tree);
         this.obstacles.push({ x: tx, z: tz, radius: 1.1 });
       }
+      this.spawnPerimeterDistantHorizon(b, aniso, true);
       this.spawnAmbientParticles('#fef08a', 70, b);
     } else if (mapId === 'prontera_field') {
-      // Dirt pathway leading across the field & bridge
-      const pathMat = new THREE.MeshStandardMaterial({ color: '#c4b18e', roughness: 0.94 });
-      const pathMesh = new THREE.Mesh(new THREE.PlaneGeometry(5.2, b * 1.78), pathMat);
+      // Textured stone-and-cobblestone dirt pathway leading across the field & bridge
+      const pathTex = createDirtPathTexture(aniso);
+      const pathMat = new THREE.MeshStandardMaterial({ map: pathTex, roughness: 0.9 });
+      const pathMesh = new THREE.Mesh(new THREE.PlaneGeometry(5.6, b * 1.82), pathMat);
       pathMesh.rotation.x = -Math.PI / 2;
       pathMesh.position.set(0, 0.015, 0);
       pathMesh.receiveShadow = true;
       this.mapGroup.add(pathMesh);
+
+      // Rustic Wooden Fences bordering the pathway & bridge approaches
+      const fencePlacements: [number, number, number][] = [
+        [-3.3, -12, Math.PI / 2],
+        [3.3, -12, Math.PI / 2],
+        [-3.3, -21, Math.PI / 2],
+        [3.3, -21, Math.PI / 2],
+        [-3.3, 15, Math.PI / 2],
+        [3.3, 15, Math.PI / 2],
+        [-9, -2.5, 0],
+        [9, 10.5, 0],
+      ];
+      fencePlacements.forEach(([fx, fz, ry]) => {
+        const fence = buildWoodenFence(aniso, 5.4);
+        fence.position.set(fx, 0, fz);
+        fence.rotation.y = ry;
+        this.mapGroup.add(fence);
+      });
 
       // Flowing river + Detailed Arched Bridge + Waterfall cliff
       this.waterTexture = createWaterTexture(aniso);
@@ -1048,9 +1149,11 @@ export class GameEngine {
         this.mapGroup.add(bush);
       });
 
-      // Perimeter trees, 3D Instanced Grass Tufts & Floating Pollen
-      this.spawnPerimeterTrees(b, 38, false);
-      this.spawnGrassInstanced(b - 3, 280, 4);
+      // Perimeter trees, distant windmills/towers/hills, 3D Instanced Grass + Wildflowers & Pollen
+      this.spawnPerimeterTrees(b, 42, false);
+      this.spawnPerimeterDistantHorizon(b, aniso, true);
+      this.spawnGrassInstanced(b - 3, 320, 4);
+      this.spawnWildflowersInstanced(b - 3, 150, 4);
       this.spawnAmbientParticles('#fef08a', 90, b);
     } else if (mapId === 'payon_forest') {
       // Instanced Bamboo Forest
@@ -1121,6 +1224,193 @@ export class GameEngine {
 
       this.spawnGrassInstanced(b - 3, 220);
       this.spawnAmbientParticles('#bef264', 90, b);
+    } else if (mapId === 'glast_heim') {
+      // Cursed Abbey of Glast Heim (Lv.65-85)
+      const stoneMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.85 });
+      const cursedMat = new THREE.MeshStandardMaterial({
+        color: '#a855f7',
+        emissive: '#7e22ce',
+        emissiveIntensity: 1.2,
+      });
+      const roadMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.88 });
+      const roadNS = new THREE.Mesh(new THREE.PlaneGeometry(7.5, b * 1.8), roadMat);
+      roadNS.rotation.x = -Math.PI / 2;
+      roadNS.position.y = 0.02;
+      this.mapGroup.add(roadNS);
+
+      for (const [ax, az] of [
+        [-14, -14],
+        [14, -14],
+        [-14, 14],
+        [14, 14],
+        [-22, 0],
+        [22, 0],
+      ] as const) {
+        const ruin = buildStoneArchRuin();
+        ruin.position.set(ax, 0, az);
+        ruin.rotation.y = ax < 0 ? 0.4 : -0.4;
+        this.mapGroup.add(ruin);
+        this.obstacles.push({ x: ax, z: az, radius: 1.5 });
+
+        const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.85, 0), cursedMat);
+        crystal.position.set(ax, 1.35, az + 2.1);
+        crystal.scale.set(0.75, 1.8, 0.75);
+        this.mapGroup.add(crystal);
+      }
+      for (const [lx, lz] of [
+        [-5, -10],
+        [5, -10],
+        [-5, 10],
+        [5, 10],
+      ] as const) {
+        const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.55, 4.2, 8), stoneMat);
+        pillar.position.set(lx, 2.1, lz);
+        this.mapGroup.add(pillar);
+        const flame = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), cursedMat);
+        flame.position.set(lx, 4.45, lz);
+        this.mapGroup.add(flame);
+      }
+      this.spawnAmbientParticles('#a855f7', 100, b);
+    } else if (mapId === 'bio_lab') {
+      // Somatology Bio Lab Lv.85-100: Cryo-Pods & Steel Columns
+      const steelMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.35, metalness: 0.78 });
+      const gridFloor = new THREE.Mesh(
+        new THREE.PlaneGeometry(b * 1.85, b * 1.85),
+        new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.55, metalness: 0.35 })
+      );
+      gridFloor.rotation.x = -Math.PI / 2;
+      gridFloor.position.y = 0.015;
+      this.mapGroup.add(gridFloor);
+
+      const glassMat = new THREE.MeshPhysicalMaterial({
+        color: '#22d3ee',
+        emissive: '#0891b2',
+        emissiveIntensity: 0.45,
+        transparent: true,
+        opacity: 0.55,
+        roughness: 0.1,
+      });
+      const coreMat = new THREE.MeshStandardMaterial({
+        color: '#34d399',
+        emissive: '#10b981',
+        emissiveIntensity: 1.1,
+      });
+      for (const [tx, tz] of [
+        [-13, -13],
+        [13, -13],
+        [-13, 13],
+        [13, 13],
+        [-22, 0],
+        [22, 0],
+        [0, -22],
+      ] as const) {
+        const base = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.7, 0.6, 12), steelMat);
+        base.position.set(tx, 0.3, tz);
+        const tube = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.15, 4.4, 14), glassMat);
+        tube.position.set(tx, 2.8, tz);
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 0.5, 12), steelMat);
+        cap.position.set(tx, 5.2, tz);
+        const specimen = new THREE.Mesh(new THREE.OctahedronGeometry(0.65, 0), coreMat);
+        specimen.position.set(tx, 2.8, tz);
+        this.mapGroup.add(base, tube, cap, specimen);
+        this.obstacles.push({ x: tx, z: tz, radius: 1.75 });
+      }
+      this.spawnAmbientParticles('#22d3ee', 110, b);
+    } else if (mapId === 'dimensional_rift') {
+      // Dimensional Rift Lv.100-120: Obsidian Void Pillars & Crimson Rift Crystals
+      const voidStoneMat = new THREE.MeshStandardMaterial({ color: '#18181b', roughness: 0.72, metalness: 0.45 });
+      const riftCrystalMat = new THREE.MeshStandardMaterial({
+        color: '#f43f5e',
+        emissive: '#be123c',
+        emissiveIntensity: 1.25,
+      });
+      const portalCircle = new THREE.Mesh(
+        new THREE.RingGeometry(6.5, 8.2, 48),
+        new THREE.MeshBasicMaterial({ color: '#be123c', side: THREE.DoubleSide, transparent: true, opacity: 0.65 })
+      );
+      portalCircle.rotation.x = -Math.PI / 2;
+      portalCircle.position.y = 0.03;
+      this.mapGroup.add(portalCircle);
+
+      for (const [rx, rz] of [
+        [-15, -15],
+        [15, -15],
+        [-15, 15],
+        [15, 15],
+        [-24, 0],
+        [24, 0],
+        [0, -24],
+      ] as const) {
+        const obelisk = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 1.15, 6.2, 6), voidStoneMat);
+        obelisk.position.set(rx, 3.1, rz);
+        const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.85, 0), riftCrystalMat);
+        shard.position.set(rx, 6.75, rz);
+        this.mapGroup.add(obelisk, shard);
+        this.obstacles.push({ x: rx, z: rz, radius: 1.35 });
+      }
+      this.spawnAmbientParticles('#fb7185', 130, b);
+    } else if (mapId === 'guild_war') {
+      // War of Emperium — Long 3v50 Grand Castle Siege Corridor (150m Avenue)
+      const stoneWallMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.8, flatShading: true });
+      const goldTrimMat = new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.3, metalness: 0.82 });
+      const bannerMat = new THREE.MeshStandardMaterial({
+        color: '#991b1b',
+        emissive: '#7f1d1d',
+        emissiveIntensity: 0.25,
+        roughness: 0.6,
+      });
+      const roadCarpet = new THREE.Mesh(
+        new THREE.PlaneGeometry(10.5, 144),
+        new THREE.MeshStandardMaterial({ color: '#6b1414', roughness: 0.85 })
+      );
+      roadCarpet.rotation.x = -Math.PI / 2;
+      roadCarpet.position.set(0, 0.02, 2);
+      roadCarpet.receiveShadow = true;
+      this.mapGroup.add(roadCarpet);
+
+      // Castle Throne Platform around Emperium (0, -58)
+      const throneDais = new THREE.Mesh(new THREE.CylinderGeometry(8.5, 9.6, 0.45, 8), stoneWallMat);
+      throneDais.position.set(0, 0.22, -58);
+      throneDais.receiveShadow = true;
+      this.mapGroup.add(throneDais);
+
+      // Side Castle Walls & Battlement Towers along 144m corridor
+      for (const sx of [-22, 22]) {
+        const wall = new THREE.Mesh(new THREE.BoxGeometry(2.8, 5.8, 144), stoneWallMat);
+        wall.position.set(sx, 2.9, 2);
+        wall.receiveShadow = true;
+        this.mapGroup.add(wall);
+        for (let tz = -62; tz <= 64; tz += 21) {
+          const tower = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.7, 8.2, 8), stoneWallMat);
+          tower.position.set(sx, 4.1, tz);
+          const roof = new THREE.Mesh(new THREE.ConeGeometry(3.0, 2.8, 8), bannerMat);
+          roof.position.set(sx, 9.5, tz);
+          this.mapGroup.add(tower, roof);
+          this.obstacles.push({ x: sx, z: tz, radius: 2.8 });
+        }
+      }
+      // North Citadel Backdrop Wall behind Emperium
+      const northWall = new THREE.Mesh(new THREE.BoxGeometry(46, 7.6, 3.2), stoneWallMat);
+      northWall.position.set(0, 3.8, -70);
+      this.mapGroup.add(northWall);
+
+      // Guild Siege Braziers & Banners lining the Long Siege Avenue
+      for (const bz of [56, 35, 14, -9, -31, -52]) {
+        for (const bx of [-7.5, 7.5]) {
+          const brazier = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.72, 1.8, 8), goldTrimMat);
+          brazier.position.set(bx, 0.9, bz);
+          const fire = new THREE.Mesh(
+            new THREE.OctahedronGeometry(0.46, 0),
+            new THREE.MeshStandardMaterial({ color: '#f97316', emissive: '#ef4444', emissiveIntensity: 1.4 })
+          );
+          fire.position.set(bx, 2.15, bz);
+          const banner = new THREE.Mesh(new THREE.BoxGeometry(0.95, 2.6, 0.1), bannerMat);
+          banner.position.set(bx + (bx < 0 ? -1.4 : 1.4), 2.4, bz);
+          this.mapGroup.add(brazier, fire, banner);
+          this.obstacles.push({ x: bx, z: bz, radius: 0.75 });
+        }
+      }
+      this.spawnAmbientParticles('#fbbf24', 120, b);
     } else {
       // Underground Dungeon & Instances: Stone Pillars + Glowing Crystals + Torches
       const pillarMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.85 });
@@ -1169,23 +1459,29 @@ export class GameEngine {
       this.spawnAmbientParticles('#c084fc', 80, b);
     }
 
-    // Floating Clouds in outdoor maps
+    // Volumetric Fluffy White Clouds in outdoor maps
     if (mapDef.groundTheme !== 'dungeon') {
       const cloudMat = new THREE.MeshStandardMaterial({
         color: '#ffffff',
-        roughness: 0.9,
+        roughness: 0.88,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.9,
       });
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 10; i++) {
         const cg = new THREE.Group();
-        for (let k = 0; k < 3; k++) {
-          const puff = new THREE.Mesh(new THREE.SphereGeometry(2.2 - k * 0.4, 10, 8), cloudMat);
-          puff.position.set((k - 1) * 1.8, k === 1 ? 0.5 : 0, 0);
-          puff.scale.set(1.4, 0.7, 1.1);
+        const puffs = [
+          [0, 0.6, 0, 2.7, 1.5, 0.85, 1.2],
+          [-2.0, 0.1, 0.3, 2.0, 1.3, 0.72, 1.1],
+          [2.0, 0.15, -0.2, 2.1, 1.3, 0.72, 1.1],
+          [0.4, 0.25, 1.1, 1.8, 1.2, 0.7, 1.0],
+        ];
+        for (const [px, py, pz, r, sx, sy, sz] of puffs) {
+          const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 9), cloudMat);
+          puff.position.set(px, py, pz);
+          puff.scale.set(sx, sy, sz);
           cg.add(puff);
         }
-        cg.position.set((i - 4) * 18, 28 + (i % 3) * 3, -35 + (i % 4) * 20);
+        cg.position.set((i - 5) * 17, 29 + (i % 3) * 3.5, -42 + (i % 4) * 22);
         this.mapGroup.add(cg);
         this.animatableProps.push(cg);
       }
@@ -1225,9 +1521,16 @@ export class GameEngine {
       this.obstacles.push({ x: n.x, z: n.z, radius: 0.7 });
     });
 
-    // Monsters, Endless Tower, or Dungeon Instance Waves
+    // Monsters, Endless Tower, Guild War Siege, or Dungeon Instance Waves
     this.towerClearedFlag = false;
-    if (mapId === 'endless_tower') {
+    if (mapId === 'guild_war') {
+      this.instanceWave = 0;
+      this.woeActive = true;
+      this.woeTimerSec = 480;
+      this.woeDefendersDefeated = 0;
+      this.woeCastleConquered = false;
+      this.setupGuildWarSiege();
+    } else if (mapId === 'endless_tower') {
       this.instanceWave = 0;
       this.spawnEndlessTowerFloor(this.saveState.towerFloor || 1);
     } else if (mapDef.isInstance) {
@@ -1241,6 +1544,12 @@ export class GameEngine {
           this.spawnMonster(sp.templateId, b - 6);
         }
       });
+      if (mapId === 'dimensional_rift') {
+        const valk = this.spawnMonster('valkyrie_randgris', 18);
+        valk.homeX = -18;
+        valk.homeZ = -18;
+        valk.mesh.position.set(-18, 0, -18);
+      }
     }
 
     // Player spawn
@@ -1322,6 +1631,84 @@ export class GameEngine {
     this.mapGroup.add(inst);
   }
 
+  private spawnWildflowersInstanced(bounds: number, count: number, riverZ?: number): void {
+    const petalGeo = new THREE.OctahedronGeometry(0.16, 0);
+    petalGeo.scale(1.1, 0.48, 1.1);
+    petalGeo.translate(0, 0.34, 0);
+    const petalMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.45,
+      emissive: '#ffffff',
+      emissiveIntensity: 0.14,
+    });
+    const inst = new THREE.InstancedMesh(petalGeo, petalMat, count);
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+    const palette = ['#f472b6', '#fde047', '#ffffff', '#7dd3fc', '#fb7185', '#c084fc'];
+    for (let i = 0; i < count; i++) {
+      let fx = (Math.random() - 0.5) * bounds * 1.86;
+      let fz = (Math.random() - 0.5) * bounds * 1.86;
+      if (riverZ !== undefined && Math.abs(fz - riverZ) < 5.2) {
+        fz += fz >= riverZ ? 6.4 : -6.4;
+      }
+      if (Math.abs(fx) < 3.9) fx += fx >= 0 ? 4.4 : -4.4;
+      dummy.position.set(fx, 0, fz);
+      dummy.rotation.y = Math.random() * Math.PI * 2;
+      dummy.scale.setScalar(0.8 + Math.random() * 0.55);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+      col.set(palette[i % palette.length]);
+      inst.setColorAt(i, col);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    inst.computeBoundingSphere();
+    this.mapGroup.add(inst);
+  }
+
+  private spawnPerimeterDistantHorizon(bounds: number, aniso: number, includeWindmills = true): void {
+    // Rolling atmospheric green hills framing the far horizon
+    const hillCols = ['#52a648', '#428f3d', '#60b654', '#3b8238'];
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2 + 0.18;
+      const dist = bounds + 26 + (i % 3) * 10;
+      const hill = buildDistantHill(hillCols[i % hillCols.length], 16 + (i % 4) * 4, 6.5 + (i % 3) * 2.5);
+      hill.position.set(Math.cos(a) * dist, -0.4, Math.sin(a) * dist);
+      hill.rotation.y = a + Math.PI / 2;
+      this.mapGroup.add(hill);
+    }
+
+    // Stylized medieval windmills & village spires rising on the sunlit horizon
+    if (includeWindmills) {
+      const windmillSpecs: [number, number, number][] = [
+        [-bounds - 12, -bounds - 8, 0.55],
+        [bounds + 14, -bounds - 10, -0.65],
+        [-bounds - 16, bounds + 10, 1.15],
+      ];
+      windmillSpecs.forEach(([wx, wz, ry]) => {
+        const mill = buildWindmill(aniso);
+        mill.position.set(wx, 0, wz);
+        mill.rotation.y = ry;
+        this.mapGroup.add(mill);
+        if (mill.userData.windmillSails) {
+          this.windmillSails.push(mill.userData.windmillSails as THREE.Object3D);
+        }
+      });
+
+      const towerSpecs: [number, number, string][] = [
+        [0, -bounds - 16, '#1d4ed8'],
+        [bounds + 13, bounds + 9, '#b91c1c'],
+        [-bounds - 14, 2, '#047857'],
+      ];
+      towerSpecs.forEach(([tx, tz, roofCol], idx) => {
+        const tower = buildVillageTower(aniso, roofCol);
+        tower.position.set(tx, 0, tz);
+        tower.rotation.y = idx * 0.7;
+        this.mapGroup.add(tower);
+      });
+    }
+  }
+
   private spawnAmbientParticles(colorHex: string, count: number, bounds: number): void {
     const positions = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
@@ -1386,7 +1773,13 @@ export class GameEngine {
         ? ['poring', 'lunatic', 'fabre']
         : f <= 35
           ? ['spore', 'elder_willow', 'wolf']
-          : ['skeleton', 'whisper', 'abysmal_knight'];
+          : f <= 55
+            ? ['skeleton', 'whisper', 'abysmal_knight']
+            : f <= 75
+              ? ['raydric', 'evil_druid', 'khalitzburg']
+              : f <= 90
+                ? ['sniper_cecil', 'high_wiz_kathryne', 'biolab_assassin']
+                : ['morroc_incarnation', 'valkyrie_guard', 'biolab_assassin'];
 
     const hpMul = 1 + (f - 1) * 0.22;
     const atkMul = 1 + (f - 1) * 0.11;
@@ -1404,7 +1797,20 @@ export class GameEngine {
     };
 
     if (isBossFloor) {
-      const bossId = f % 15 === 0 ? 'baphomet' : f % 10 === 0 ? 'eddga' : 'king_poring';
+      const bossId =
+        f === 100
+          ? 'satan_morroc'
+          : f >= 90 && f % 5 === 0
+            ? 'valkyrie_randgris'
+            : f >= 75 && f % 10 === 0
+              ? 'lord_knight_seyren'
+              : f >= 60 && f % 10 === 0
+                ? 'dark_lord'
+                : f % 15 === 0
+                  ? 'baphomet'
+                  : f % 10 === 0
+                    ? 'eddga'
+                    : 'king_poring';
       const boss = this.spawnMonster(bossId, 8);
       applyTowerScale(boss);
       for (let i = 0; i < 3; i++) {
@@ -1451,6 +1857,19 @@ export class GameEngine {
     this.callbacks.onSaveRequest();
   }
 
+  private getMvpScale(tpl: { lv: number; isMvp: boolean }) {
+    if (!tpl.isMvp) return { hpScale: 1, rewardScale: 1 };
+    const effLv = Math.max(tpl.lv, this.saveState.baseLv);
+    const lvExcess = Math.max(0, effLv - 15);
+    const hpScale =
+      1 +
+      Math.max(0, this.saveState.baseLv - 1) * 0.58 +
+      Math.pow(lvExcess / 30, 2.0) * 18 +
+      (this.saveState.rebirthCount ?? 0) * 5.0;
+    const rewardScale = 1 + Math.max(0, this.saveState.baseLv - 1) * 0.14;
+    return { hpScale, rewardScale };
+  }
+
   private spawnMonster(templateId: string, range: number): ActiveMonster {
     const tpl = MONSTERS[templateId];
     const angle = Math.random() * Math.PI * 2;
@@ -1464,9 +1883,8 @@ export class GameEngine {
     mesh.userData.monsterUid = uid;
     this.entitiesGroup.add(mesh);
 
-    const lvScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.25 : 1;
-    const rewardScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.12 : 1;
-    const scaledMaxHp = Math.round(tpl.maxHp * lvScale);
+    const { hpScale, rewardScale } = this.getMvpScale(tpl);
+    const scaledMaxHp = Math.round(tpl.maxHp * hpScale);
 
     const mob: ActiveMonster = {
       uid,
@@ -1476,7 +1894,7 @@ export class GameEngine {
       element: tpl.element,
       hp: scaledMaxHp,
       maxHp: scaledMaxHp,
-      atk: tpl.atk,
+      atk: tpl.isMvp ? Math.round(tpl.atk * (1 + Math.max(0, this.saveState.baseLv - 20) * 0.03)) : tpl.atk,
       exp: Math.round(tpl.exp * rewardScale),
       jobExp: Math.round(tpl.jobExp * rewardScale),
       zenyMin: Math.round(tpl.zenyMin * rewardScale),
@@ -1500,9 +1918,189 @@ export class GameEngine {
     return mob;
   }
 
+  public enterGuildWar(): void {
+    this.loadMap('guild_war', 0, 68);
+  }
+
+  private setupGuildWarSiege(): void {
+    // 5 Sequential Barricade Gates down the 150m Castle Corridor
+    const gateZs = [46, 24, 2, -20, -40];
+    gateZs.forEach((gz) => {
+      this.spawnWoeStructure('woe_barricade', 0, gz);
+    });
+    // Central Emperium Crystal on North Throne Dais
+    this.spawnWoeStructure('emperium', 0, -58);
+
+    // 50 Enemy Guild Defenders (5 battalions x 10 elites guarding each tier + Emperium)
+    const defenderJobs: JobClass[] = [
+      'swordsman', 'swordsman', 'archer', 'archer',
+      'mage', 'mage', 'priest', 'priest', 'monk', 'assassin',
+    ];
+    const jobTitles: Record<JobClass, string> = {
+      swordsman: 'LordKnight',
+      archer: 'Sniper',
+      mage: 'HighWiz',
+      priest: 'ArchBishop',
+      monk: 'Shura',
+      assassin: 'GuillotineX',
+    };
+    const tierZs = [51, 29, 7, -15, -48];
+    let defNum = 1;
+    tierZs.forEach((tz, tIdx) => {
+      for (let slot = 0; slot < 10; slot++) {
+        const dJob = defenderJobs[slot];
+        const rowOffset = slot < 5 ? 0 : -4.5;
+        const colIdx = slot % 5;
+        const dx = (colIdx - 2) * 3.8 + (tIdx % 2 === 0 ? 0.5 : -0.5);
+        const dz = tz + rowOffset;
+        this.spawnWoeDefender(dJob, `Def ${jobTitles[dJob]} #${defNum++}`, dx, dz);
+      }
+    });
+
+    soundEngine.playMvpSpawn();
+    this.callbacks.onChat({
+      sender: 'War of Emperium',
+      text: '⚔️ ศึก 3 vs 50 เริ่มขึ้นแล้ว! ปาร์ตี้ 3 คนบุกทลายป้อม 5 ด่าน ฝ่ากองทัพกิลด์ป้องกัน 50 คนเพื่อตีหิน Emperium ภายใน 8 นาที!',
+      type: 'mvp',
+    });
+  }
+
+  private spawnWoeStructure(templateId: 'woe_barricade' | 'emperium', x: number, z: number): ActiveMonster {
+    const tpl = MONSTERS[templateId];
+    const mesh = buildMonsterMesh(templateId, tpl.scale);
+    mesh.position.set(x, 0, z);
+    const uid = `woe_${templateId}_${Math.random().toString(36).slice(2, 7)}`;
+    mesh.userData.monsterUid = uid;
+    this.entitiesGroup.add(mesh);
+
+    const lvScale = 1 + Math.max(0, this.saveState.baseLv - 45) * 0.018;
+    const scaledMaxHp = Math.round(tpl.maxHp * lvScale);
+    const mob: ActiveMonster = {
+      uid,
+      templateId,
+      name: tpl.name,
+      lv: Math.max(tpl.lv, this.saveState.baseLv),
+      element: tpl.element,
+      hp: scaledMaxHp,
+      maxHp: scaledMaxHp,
+      atk: tpl.atk,
+      exp: tpl.exp,
+      jobExp: tpl.jobExp,
+      zenyMin: tpl.zenyMin,
+      zenyMax: tpl.zenyMax,
+      speed: 0,
+      isMvp: false,
+      aggressive: false,
+      mesh,
+      homeX: x,
+      homeZ: z,
+      attackCd: 0,
+      hitFlash: 0,
+      damageContributors: {},
+      dead: false,
+      respawnTimer: 0,
+      skillCd: 99,
+      fightTime: 0,
+      phase: 1,
+    };
+    this.monsters.push(mob);
+    return mob;
+  }
+
+  private spawnWoeDefender(job: JobClass, name: string, x: number, z: number): ActiveMonster {
+    const pTier = this.getBotProgressionTier();
+    const defTier: JobTier = pTier.tier >= 2 ? 3 : 2;
+    const char = buildCharacterMesh(
+      {
+        name,
+        job,
+        hairStyle: job === 'swordsman' ? 'spiky' : job === 'archer' ? 'twintail' : 'long',
+        hairColor: job === 'swordsman' ? '#ef4444' : job === 'mage' ? '#a855f7' : '#fde047',
+        outfitColor: '#7f1d1d',
+        skinTone: '#fde2cf',
+        headgear: job === 'swordsman' ? 'crown' : job === 'priest' ? 'angel_halo' : 'devil_horns',
+        wings: defTier === 3 ? 'devil_wings' : 'none',
+        jobTier: defTier,
+      },
+      14,
+      true,
+      defTier,
+      1,
+      false,
+      '#ef4444'
+    );
+    // Disable shadows on 50 defenders to preserve 60fps performance
+    char.root.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        (obj as THREE.Mesh).castShadow = false;
+      }
+    });
+    char.root.position.set(x, 0, z);
+    char.root.userData.headHeight = 2.45;
+    const uid = `woe_def_${job}_${Math.random().toString(36).slice(2, 6)}`;
+    char.root.userData.monsterUid = uid;
+    this.entitiesGroup.add(char.root);
+
+    const lv = Math.max(85, this.saveState.baseLv + 8);
+    const maxHp = Math.round(45000 + lv * 1900);
+    const mob: ActiveMonster = {
+      uid,
+      templateId: 'khalitzburg',
+      name,
+      lv,
+      element:
+        job === 'mage'
+          ? 'fire'
+          : job === 'priest'
+            ? 'holy'
+            : job === 'assassin'
+              ? 'dark'
+              : job === 'monk'
+                ? 'earth'
+                : 'neutral',
+      hp: maxHp,
+      maxHp,
+      atk: Math.round(340 + lv * 16),
+      exp: 1100 + lv * 26,
+      jobExp: 620 + lv * 16,
+      zenyMin: 1100,
+      zenyMax: 2200,
+      speed: 6.1,
+      isMvp: false,
+      aggressive: true,
+      mesh: char.root,
+      homeX: x,
+      homeZ: z,
+      attackCd: 0.4 + Math.random() * 0.5,
+      hitFlash: 0,
+      damageContributors: {},
+      dead: false,
+      respawnTimer: 28,
+      skillCd: 2.0 + Math.random() * 2.5,
+      fightTime: 0,
+      phase: 1,
+      isWoeDefender: true,
+      defenderJob: job,
+      defenderChar: char,
+      defenderSkillCd: 1.8 + Math.random() * 2.2,
+    };
+    this.monsters.push(mob);
+    return mob;
+  }
+
+  private getBotProgressionTier(): { tier: JobTier; rebirth: number; refine: number; golden: boolean } {
+    const lv = this.saveState.baseLv;
+    const pTier = this.saveState.jobTier ?? 1;
+    const pRebirth = this.saveState.rebirthCount ?? 0;
+    const tier: JobTier = lv >= 60 || pTier === 3 || pRebirth > 0 ? 3 : lv >= 30 || pTier >= 2 ? 2 : 1;
+    const rebirth = tier === 3 ? Math.max(1, pRebirth) : 0;
+    const refine = tier === 3 ? 15 : tier === 2 ? 10 : Math.min(9, Math.floor(lv / 4));
+    return { tier, rebirth, refine, golden: tier >= 2 };
+  }
+
   public summonMvpBossNow(): void {
     const mapDef = MAPS[this.saveState.mapId];
-    if (mapDef.isTown) {
+    if (mapDef.isTown || this.saveState.mapId === 'guild_war') {
       // Warp to Prontera Field where MVP is active
       this.loadMap('prontera_field', 0, -20);
     }
@@ -1527,42 +2125,63 @@ export class GameEngine {
       disposeObject3D(b.char.root);
     });
     this.bots = [];
-    const count = Math.max(0, Math.min(15, this.saveState.settings.botCount));
-    const jobs: JobClass[] = ['swordsman', 'archer', 'mage', 'priest'];
+    const isWoe = this.saveState.mapId === 'guild_war';
+    // In Guild War 3v50, only the Player + 2 AI Party Allies fight the 50 enemy defenders!
+    const count = isWoe ? 0 : Math.max(0, Math.min(15, this.saveState.settings.botCount));
+    const jobs: JobClass[] = ['swordsman', 'archer', 'mage', 'priest', 'monk', 'assassin'];
     const hairs = ['#f4c842', '#dc2626', '#2563eb', '#f472b6', '#e2e8f0', '#10b981'];
     const outfits = ['#1d4ed8', '#b91c1c', '#047857', '#6d28d9', '#b45309'];
-    const headgears: HeadgearId[] = ['poring_hat', 'cat_ears', 'ribbon', 'crown', 'angel_halo', 'none'];
+    const headgears: HeadgearId[] = ['crown', 'angel_halo', 'devil_horns', 'cat_ears', 'ribbon', 'poring_hat'];
+    const wingsPool: WingId[] = ['valkyrie_wings', 'angel_wings', 'flame_wings', 'devil_wings'];
     const names = [
       'KnightZero', 'AcolyteMia', 'WizKael', 'PoringLover', 'SoraTH',
       'BaphoHunter', 'ValkyrieIce', 'KafraFan', 'CritMaster', 'HealerLuna',
-      'PronteraBoy', 'PayonFox', 'MidgardAce', 'NovaMage', 'RuneBlade',
+      'PronteraBoy', 'PayonFox', 'MidgardAce', 'ShuraFist', 'ShadowCross',
     ];
     const bounds = MAPS[this.saveState.mapId].bounds - 6;
+    const prog = this.getBotProgressionTier();
 
     for (let i = 0; i < count; i++) {
       const job = jobs[i % jobs.length];
-      const char = buildCharacterMesh({
-        name: names[i % names.length],
-        job,
-        hairStyle: i % 2 === 0 ? 'spiky' : 'twintail',
-        hairColor: hairs[i % hairs.length],
-        outfitColor: outfits[i % outfits.length],
-        skinTone: '#fde2cf',
-        headgear: headgears[i % headgears.length],
-      });
-      const bx = (Math.random() - 0.5) * bounds * 1.4;
-      const bz = (Math.random() - 0.5) * bounds * 1.4;
+      const wing: WingId =
+        prog.tier === 3
+          ? wingsPool[i % wingsPool.length]
+          : prog.tier === 2 && i % 2 === 0
+            ? wingsPool[i % wingsPool.length]
+            : 'none';
+      const char = buildCharacterMesh(
+        {
+          name: isWoe ? `Vanguard ${names[i % names.length]}` : names[i % names.length],
+          job,
+          hairStyle: i % 2 === 0 ? 'spiky' : 'twintail',
+          hairColor: hairs[i % hairs.length],
+          outfitColor: outfits[i % outfits.length],
+          skinTone: '#fde2cf',
+          headgear: headgears[i % headgears.length],
+          wings: wing,
+          jobTier: prog.tier,
+        },
+        prog.refine,
+        prog.golden,
+        prog.tier,
+        prog.rebirth,
+        false,
+        isWoe ? '#22d3ee' : undefined
+      );
+      const bx = isWoe ? (i % 2 === 0 ? -5.5 : 5.5) + (Math.random() - 0.5) * 3 : (Math.random() - 0.5) * bounds * 1.4;
+      const bz = isWoe ? 21 + Math.random() * 5 : (Math.random() - 0.5) * bounds * 1.4;
       char.root.position.set(bx, 0, bz);
       this.entitiesGroup.add(char.root);
       this.bots.push({
         id: `bot_${i}`,
-        name: names[i % names.length],
+        name: isWoe ? `Vanguard ${names[i % names.length]}` : names[i % names.length],
         job,
         char,
         targetX: (Math.random() - 0.5) * bounds * 1.2,
         targetZ: (Math.random() - 0.5) * bounds * 1.2,
         waitTimer: Math.random() * 2,
         attackCd: Math.random(),
+        skillCd: 2 + Math.random() * 2.5,
         emoticonTimer: 2 + Math.random() * 6,
       });
     }
@@ -1577,56 +2196,149 @@ export class GameEngine {
     return this.aiPartyEnabled;
   }
 
+  public switchJobClass(newJob: JobClass): SaveState | null {
+    if (this.saveState.customization.job === newJob) return null;
+    const starterByJob: Record<JobClass, string> = {
+      swordsman: 'bastard_sword',
+      archer: 'hunter_bow',
+      mage: 'arc_wand',
+      priest: 'holy_rod',
+      monk: 'iron_knuckles',
+      assassin: 'jur_katar',
+    };
+
+    let nextInv = [...this.saveState.inventory];
+    let nextEquipped = this.saveState.equippedWeaponId;
+    const curWep = nextEquipped ? ITEM_CATALOG[nextEquipped] : undefined;
+    if (curWep && curWep.jobRestrict && curWep.jobRestrict !== newJob) {
+      // Find compatible weapon in inventory or grant starter weapon
+      const compatible = nextInv
+        .filter(
+          (i) => i.category === 'weapon' && (!i.jobRestrict || i.jobRestrict === newJob)
+        )
+        .sort((a, b) => (b.atkBonus || 0) + (b.matkBonus || 0) - ((a.atkBonus || 0) + (a.matkBonus || 0)))[0];
+      if (compatible) {
+        nextEquipped = compatible.id;
+      } else {
+        const starterTpl = ITEM_CATALOG[starterByJob[newJob]];
+        if (starterTpl) {
+          nextInv.push({ ...starterTpl, quantity: 1 });
+          nextEquipped = starterTpl.id;
+        }
+      }
+    } else if (!nextEquipped) {
+      const starterTpl = ITEM_CATALOG[starterByJob[newJob]];
+      if (starterTpl) {
+        const hasIt = nextInv.some((i) => i.id === starterTpl.id);
+        if (!hasIt) nextInv.push({ ...starterTpl, quantity: 1 });
+        nextEquipped = starterTpl.id;
+      }
+    }
+
+    const nextSkillLevels: Record<string, number> = { ...(this.saveState.skillLevels || {}) };
+    SKILLS_BY_JOB[newJob].forEach((sk) => {
+      if (nextSkillLevels[sk.id] === undefined) nextSkillLevels[sk.id] = 1;
+    });
+
+    this.saveState = {
+      ...this.saveState,
+      customization: { ...this.saveState.customization, job: newJob },
+      inventory: nextInv,
+      equippedWeaponId: nextEquipped,
+      skillLevels: nextSkillLevels,
+    };
+    this.rebuildPlayerMesh();
+    this.rebuildAiAllies();
+    soundEngine.playLevelUp();
+    this.callbacks.onChat({
+      sender: 'Job Master',
+      text: `✨ สลับสายอาชีพเป็น "${JOB_INFO[newJob].thaiName}" เรียบร้อย! (คงเลเวล ของ และสเตตัสครบ 100%)`,
+      type: 'mvp',
+    });
+    this.callbacks.onSaveRequest();
+    return this.saveState;
+  }
+
   private rebuildAiAllies(): void {
     this.aiAllies.forEach((a) => {
       this.entitiesGroup.remove(a.char.root);
       disposeObject3D(a.char.root);
     });
     this.aiAllies = [];
-    if (!this.aiPartyEnabled) return;
+    const isWoe = this.saveState.mapId === 'guild_war';
+    if (!this.aiPartyEnabled && !isWoe) return;
 
-    const allJobs: JobClass[] = ['swordsman', 'archer', 'mage', 'priest'];
+    const allJobs: JobClass[] = ['swordsman', 'archer', 'mage', 'priest', 'monk', 'assassin'];
     const partnerJobs = allJobs.filter((j) => j !== this.saveState.customization.job).slice(0, 2);
     const namesByJob: Record<JobClass, string> = {
       swordsman: 'Sir Leon (AI)',
       archer: 'Sylph (AI)',
       mage: 'Aria (AI)',
       priest: 'Sister Elly (AI)',
+      monk: 'Master Jin (AI)',
+      assassin: 'Kage (AI)',
     };
     const outfits: Record<JobClass, string> = {
       swordsman: '#b91c1c',
       archer: '#047857',
       mage: '#1d4ed8',
       priest: '#b45309',
+      monk: '#c2410c',
+      assassin: '#581c87',
     };
     const headgears: Record<JobClass, HeadgearId> = {
-      swordsman: 'devil_horns',
+      swordsman: 'crown',
       archer: 'cat_ears',
       mage: 'ribbon',
       priest: 'angel_halo',
+      monk: 'devil_horns',
+      assassin: 'devil_horns',
     };
+    const wingsByJob: Record<JobClass, WingId> = {
+      swordsman: 'flame_wings',
+      archer: 'valkyrie_wings',
+      mage: 'devil_wings',
+      priest: 'angel_wings',
+      monk: 'flame_wings',
+      assassin: 'devil_wings',
+    };
+    const prog = this.getBotProgressionTier();
 
     partnerJobs.forEach((job, idx) => {
-      const char = buildCharacterMesh({
-        name: namesByJob[job],
-        job,
-        hairStyle: job === 'swordsman' ? 'spiky' : job === 'archer' ? 'twintail' : 'long',
-        hairColor:
-          job === 'swordsman'
-            ? '#dc2626'
-            : job === 'archer'
-              ? '#10b981'
-              : job === 'mage'
-                ? '#2563eb'
-                : '#f4c842',
-        outfitColor: outfits[job],
-        skinTone: '#fde2cf',
-        headgear: headgears[job],
-      });
-      char.root.position.set(this.playerPos.x + (idx === 0 ? -2.2 : 2.2), 0, this.playerPos.z - 2);
+      const char = buildCharacterMesh(
+        {
+          name: namesByJob[job],
+          job,
+          hairStyle: job === 'swordsman' || job === 'monk' ? 'spiky' : job === 'archer' ? 'twintail' : 'long',
+          hairColor:
+            job === 'swordsman'
+              ? '#dc2626'
+              : job === 'archer'
+                ? '#10b981'
+                : job === 'mage'
+                  ? '#2563eb'
+                  : job === 'monk'
+                    ? '#f97316'
+                    : job === 'assassin'
+                      ? '#a855f7'
+                      : '#f4c842',
+          outfitColor: outfits[job],
+          skinTone: '#fde2cf',
+          headgear: headgears[job],
+          wings: prog.tier >= 2 ? wingsByJob[job] : 'none',
+          jobTier: prog.tier,
+        },
+        prog.refine,
+        prog.golden,
+        prog.tier,
+        prog.rebirth,
+        false,
+        isWoe ? '#22d3ee' : undefined
+      );
+      char.root.position.set(this.playerPos.x + (idx === 0 ? -2.2 : 2.2), 0, this.playerPos.z + 2);
       this.entitiesGroup.add(char.root);
-      const maxHp = 950 + this.saveState.baseLv * 110;
-      const maxSp = 220 + this.saveState.baseLv * 15;
+      const maxHp = isWoe ? 8500 + this.saveState.baseLv * 520 : 1800 + this.saveState.baseLv * 220;
+      const maxSp = 360 + this.saveState.baseLv * 25;
       this.aiAllies.push({
         id: `ally_${job}`,
         name: namesByJob[job],
@@ -1638,7 +2350,7 @@ export class GameEngine {
         maxSp,
         char,
         attackCd: 0,
-        skillCd: 2,
+        skillCd: 2.2 + idx * 1.1,
       });
     });
   }
@@ -1731,7 +2443,47 @@ export class GameEngine {
     });
   }
 
+  public cleanseDebuffs(silent = false): boolean {
+    let hadAny = false;
+    (Object.keys(this.playerDebuffs) as DebuffType[]).forEach((k) => {
+      if (this.playerDebuffs[k] > 0) {
+        hadAny = true;
+        this.playerDebuffs[k] = 0;
+      }
+    });
+    if (hadAny && !silent) {
+      this.vfx.spawnBlessingAura(this.playerPos, 0.8);
+      this.emitFloatingNumber(this.playerPos, 0, false, true, 'CLEANSED!');
+    }
+    return hadAny;
+  }
+
+  private applyDebuff(type: DebuffType, duration: number): void {
+    const prev = this.playerDebuffs[type] ?? 0;
+    this.playerDebuffs[type] = Math.max(prev, duration);
+    if (prev <= 0.1) {
+      const meta = DEBUFF_META[type];
+      this.emitFloatingNumber(this.playerPos, 0, false, true, `${meta.label.toUpperCase()}!`, false, 2.5);
+      this.callbacks.onChat({
+        sender: 'Debuff',
+        text: `⚠️ ติดสถานะ "${meta.label}" (${meta.desc}) เป็นเวลา ${duration.toFixed(0)} วินาที! (ใช้ยา Yggdrasil หรือสกิลลบล้างได้)`,
+        type: 'system',
+      });
+    }
+  }
+
   private getDerived() {
+    const activeBuffsMap: Record<string, boolean> = {};
+    (Object.keys(this.activeBuffTimers) as SkillBuffType[]).forEach((b) => {
+      if (this.activeBuffTimers[b] > 0) activeBuffsMap[b] = true;
+    });
+    if (this.blessingTimer > 0) activeBuffsMap.blessing = true;
+
+    const activeDebuffsMap: Record<string, boolean> = {};
+    (Object.keys(this.playerDebuffs) as DebuffType[]).forEach((d) => {
+      if (this.playerDebuffs[d] > 0) activeDebuffsMap[d] = true;
+    });
+
     return computeDerivedStats(
       this.saveState.customization.job,
       this.saveState.baseLv,
@@ -1739,11 +2491,12 @@ export class GameEngine {
       this.saveState.inventory,
       this.saveState.equippedWeaponId,
       this.saveState.equippedHeadgearId,
-      this.blessingTimer > 0,
+      this.blessingTimer > 0 || (this.activeBuffTimers.blessing ?? 0) > 0,
       this.saveState.equippedCardIds || [],
       {
         jobTier: this.saveState.jobTier ?? 1,
         rebirthCount: this.saveState.rebirthCount ?? 0,
+        equippedArmorId: this.saveState.equippedArmorId ?? 'cotton_shirt',
         equippedWingId: this.saveState.equippedWingId ?? 'none',
         equippedPetId: this.saveState.equippedPetId ?? 'none',
         isMounted: Boolean(this.saveState.isMounted),
@@ -1751,6 +2504,9 @@ export class GameEngine {
         weaponCardSlots: this.saveState.weaponCardSlots || [],
         armorCardSlots: this.saveState.armorCardSlots || [],
         handbook: this.saveState.handbook,
+        isCastleLord: Boolean(this.saveState.isCastleLord),
+        activeBuffs: activeBuffsMap,
+        activeDebuffs: activeDebuffsMap,
       }
     );
   }
@@ -1761,13 +2517,14 @@ export class GameEngine {
     const target = this.findAttackTarget(18);
     if (!target) {
       const job = this.saveState.customization.job;
+      const imbue = this.saveState.activeArrowElement || 'neutral';
+      const elCol = ELEMENT_INFO[imbue].color;
       const aimPos = new THREE.Vector3(
         this.playerPos.x + Math.sin(this.playerYaw) * 9,
         0,
         this.playerPos.z + Math.cos(this.playerYaw) * 9
       );
       if (job === 'archer') {
-        const elCol = ELEMENT_INFO[this.saveState.activeArrowElement || 'neutral'].color;
         this.swingAnimTimer = 0.16;
         this.vfx.spawnArrowProjectile(this.playerPos, aimPos, false, 1, elCol);
         soundEngine.playSlash();
@@ -1779,9 +2536,18 @@ export class GameEngine {
         this.castAnimTimer = 0.25;
         this.vfx.spawnHolyLight(aimPos);
         soundEngine.playHeal();
+      } else if (job === 'monk' || job === 'assassin') {
+        this.swingAnimTimer = 0.22;
+        this.vfx.spawnSlashArc(
+          this.playerPos,
+          this.playerYaw,
+          false,
+          imbue !== 'neutral' ? elCol : job === 'monk' ? '#fb923c' : '#c084fc'
+        );
+        soundEngine.playSlash();
       } else {
         this.swingAnimTimer = 0.25;
-        this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, false);
+        this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, false, imbue !== 'neutral' ? elCol : '#fbbf24');
         soundEngine.playSlash();
       }
       return;
@@ -1843,6 +2609,16 @@ export class GameEngine {
       return;
     }
 
+    if (this.playerDebuffs.silence > 0 && !skill.isHeal && !skill.isBuff && !skill.isCleanse) {
+      this.emitFloatingNumber(this.playerPos, 0, false, true, 'SILENCED!', false, 2.3);
+      this.callbacks.onChat({
+        sender: 'Debuff',
+        text: `🔇 ติดสถานะใบ้ (Silence) ไม่สามารถใช้สกิลโจมตี ${skill.name} ได้! ใช้ยา Yggdrasil หรือสกิลบัฟ/ฮีลเพื่อลบล้าง!`,
+        type: 'system',
+      });
+      return;
+    }
+
     const cd = this.skillCooldowns[skill.id] || 0;
     if (cd > 0) return;
     if (this.saveState.sp < skill.spCost) {
@@ -1862,30 +2638,49 @@ export class GameEngine {
     this.skillCooldowns[skill.id] = Math.max(0.5, skill.cooldown * (1 - derived.cooldownReduction));
     this.castAnimTimer = 0.35;
 
+    if (skill.isCleanse) {
+      this.cleanseDebuffs();
+    }
+
+    if (skill.buffType) {
+      const dur = 20 + (skLevel - 1) * 2;
+      this.activeBuffTimers[skill.buffType] = dur;
+      if (skill.buffType === 'blessing') {
+        this.blessingTimer = dur;
+      }
+      this.vfx.spawnBlessingAura(this.playerPos);
+      this.aiAllies.forEach((ally) => this.vfx.spawnBlessingAura(ally.char.root.position, 0.5));
+      if (skill.buffType === 'steel_body') {
+        const healAmount = Math.round((derived.maxHp * 0.24 + derived.atk * 1.2) * skillPowerMul);
+        this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + healAmount);
+        this.vfx.spawnHealPillar(this.playerPos);
+        this.emitFloatingNumber(this.playerPos, healAmount, false, true, `STEEL BODY Lv.${skLevel}`);
+      } else {
+        this.emitFloatingNumber(this.playerPos, 0, false, true, `${skill.name.toUpperCase()}!`);
+      }
+      soundEngine.playHeal();
+      this.callbacks.onChat({
+        sender: 'Skill',
+        text: `✨ ใช้ ${skill.thaiName} Lv.${skLevel}! เสริมพลังและลบล้างดีบัพนาน ${dur} วินาที`,
+        type: 'combat',
+      });
+      return;
+    }
+
     if (skill.isHeal) {
-      const healAmount = Math.round((derived.matk * skill.multiplier + 250) * skillPowerMul);
+      const healAmount = Math.round((derived.matk * skill.multiplier + 280) * skillPowerMul);
       this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + healAmount);
-      this.vfx.spawnHealPillar(this.playerPos);
-      this.emitFloatingNumber(this.playerPos, healAmount, false, true, `HEAL Lv.${skLevel}`);
+      if (skill.id === 'sanctuary') {
+        this.vfx.spawnSanctuaryZone(this.playerPos, 5.2);
+      } else {
+        this.vfx.spawnHealPillar(this.playerPos);
+      }
+      this.emitFloatingNumber(this.playerPos, healAmount, false, true, `${skill.name.toUpperCase()} Lv.${skLevel}`);
       this.aiAllies.forEach((ally) => {
         ally.hp = Math.min(ally.maxHp, ally.hp + healAmount);
         this.vfx.spawnHealPillar(ally.char.root.position, 0.5);
       });
       soundEngine.playHeal();
-      return;
-    }
-
-    if (skill.isBuff) {
-      const dur = 20 + (skLevel - 1) * 2;
-      this.blessingTimer = dur;
-      this.vfx.spawnBlessingAura(this.playerPos);
-      this.aiAllies.forEach((ally) => this.vfx.spawnBlessingAura(ally.char.root.position, 0.5));
-      soundEngine.playHeal();
-      this.callbacks.onChat({
-        sender: 'Skill',
-        text: `ใช้ Blessing Lv.${skLevel}! พลังโจมตีและความเร็วเพิ่มขึ้น ${dur} วินาที`,
-        type: 'combat',
-      });
       return;
     }
 
@@ -1905,18 +2700,28 @@ export class GameEngine {
     }
 
     const job = this.saveState.customization.job;
+    const isMagic =
+      job === 'mage' ||
+      (job === 'priest' && skill.id !== 'asura_strike') ||
+      skill.id === 'soul_destroyer';
+    const imbue = this.saveState.activeArrowElement || 'neutral';
     const effectiveElement: ElementType =
-      job === 'archer' && this.saveState.activeArrowElement && this.saveState.activeArrowElement !== 'neutral'
-        ? this.saveState.activeArrowElement
+      imbue !== 'neutral' && (!isMagic || skill.element === 'neutral')
+        ? imbue
         : skill.element;
     const arrowCol = ELEMENT_INFO[effectiveElement].color;
 
     // Spawn Skill Visuals, Animations, Camera Shake & Punchy Audio
-    if (skill.id === 'bash') {
-      this.startPlayerAnim('slash', 0.32);
-      this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, true, '#f97316');
-      soundEngine.playCrit();
-      this.camShake = Math.max(this.camShake, 0.16);
+    if (skill.id === 'bash' || skill.id === 'frost_blade') {
+      this.startPlayerAnim('slash', 0.34);
+      this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, true, skill.id === 'frost_blade' ? '#38bdf8' : '#f97316');
+      if (skill.id === 'frost_blade') {
+        this.vfx.spawnStormGust(center, skill.aoeRadius);
+        soundEngine.playHeavySkill('ice');
+      } else {
+        soundEngine.playCrit();
+      }
+      this.camShake = Math.max(this.camShake, 0.18);
     } else if (skill.id === 'magnum_break') {
       this.startPlayerAnim('spin', 0.44);
       this.vfx.spawnMagnumBreak(this.playerPos);
@@ -1987,6 +2792,12 @@ export class GameEngine {
       this.vfx.spawnLightningStorm(center, skill.aoeRadius, '#4ade80');
       soundEngine.playHeavySkill('lightning');
       this.camShake = Math.max(this.camShake, 0.22);
+    } else if (skill.id === 'claymore_trap') {
+      this.startPlayerAnim('bow', 0.38);
+      this.vfx.spawnEarthSpikes(center, skill.aoeRadius, '#ca8a04');
+      this.vfx.spawnMagnumBreak(center);
+      soundEngine.playHeavySkill('fire');
+      this.camShake = Math.max(this.camShake, 0.28);
     } else if (skill.id === 'sharp_shooting') {
       this.startPlayerAnim('leap_slam', 0.44);
       this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1, '#fef08a');
@@ -2014,6 +2825,11 @@ export class GameEngine {
       this.vfx.spawnLightningStorm(center, skill.aoeRadius, '#a3e635');
       soundEngine.playHeavySkill('lightning');
       this.camShake = Math.max(this.camShake, 0.34);
+    } else if (skill.id === 'heavens_drive') {
+      this.startPlayerAnim('cast', 0.46);
+      this.vfx.spawnEarthSpikes(center, skill.aoeRadius, '#ca8a04');
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.28);
     } else if (skill.id === 'gravity_field') {
       this.startPlayerAnim('leap_slam', 0.56);
       this.vfx.spawnGravityField(center, skill.aoeRadius, '#e879f9');
@@ -2023,17 +2839,69 @@ export class GameEngine {
       this.startPlayerAnim('cast', 0.36);
       this.vfx.spawnHolyLight(center);
       soundEngine.playHeavySkill('holy');
-    } else if (skill.id === 'magnus_exorcismus') {
+    } else if (skill.id === 'magnus_exorcismus' || skill.id === 'judex') {
       this.startPlayerAnim('leap_slam', 0.52);
       this.vfx.spawnLightningStorm(center, skill.aoeRadius, '#fde047');
       this.vfx.spawnHolyLight(center);
+      if (skill.id === 'judex') this.vfx.spawnAsuraImpact(center, '#fde047');
       soundEngine.playHeavySkill('holy');
-      this.camShake = Math.max(this.camShake, 0.28);
+      this.camShake = Math.max(this.camShake, 0.3);
+    } else if (skill.id === 'triple_attack' || skill.id === 'palm_strike' || skill.id === 'chain_crush' || skill.id === 'occult_impaction') {
+      this.startPlayerAnim(skill.id === 'chain_crush' ? 'spin' : 'slash', 0.42);
+      this.vfx.spawnWeaponTrailRing(this.playerPos, this.playerYaw, arrowCol, 2.8);
+      if (skill.id === 'palm_strike') {
+        this.vfx.spawnMagnumBreak(center);
+      } else if (skill.id === 'occult_impaction') {
+        this.vfx.spawnEarthSpikes(center, 2.8, '#ca8a04');
+      } else {
+        this.vfx.spawnHitBurst(center, true, arrowCol);
+      }
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.26);
+    } else if (skill.id === 'finger_offensive') {
+      this.startPlayerAnim('rapid_shot', 0.46);
+      for (let h = 0; h < 3; h++) {
+        setTimeout(() => {
+          if (!this.disposed) {
+            this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1.15, '#38bdf8');
+            soundEngine.playHeavySkill('lightning');
+          }
+        }, h * 85);
+      }
+      this.camShake = Math.max(this.camShake, 0.22);
     } else if (skill.id === 'asura_strike') {
       this.startPlayerAnim('asura', 0.62);
       this.vfx.spawnAsuraImpact(center, '#f59e0b');
       soundEngine.playAsuraSmash();
-      this.camShake = Math.max(this.camShake, 0.55);
+      this.camShake = Math.max(this.camShake, 0.58);
+    } else if (skill.id === 'double_fang' || skill.id === 'cross_impact') {
+      this.startPlayerAnim(skill.id === 'cross_impact' ? 'leap_slam' : 'slash', 0.44);
+      this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, true, skill.color);
+      this.vfx.spawnWeaponTrailRing(this.playerPos, this.playerYaw, skill.color, 2.6);
+      if (skill.id === 'cross_impact') {
+        this.vfx.spawnAsuraImpact(center, '#c084fc');
+        soundEngine.playAsuraSmash();
+      } else {
+        soundEngine.playCrit();
+      }
+      this.camShake = Math.max(this.camShake, skill.id === 'cross_impact' ? 0.42 : 0.2);
+    } else if (skill.id === 'venom_splasher' || skill.id === 'meteor_assault') {
+      this.startPlayerAnim('spin', 0.48);
+      this.vfx.spawnPoisonNova(center, skill.aoeRadius, skill.color);
+      if (skill.id === 'meteor_assault') this.vfx.spawnMagnumBreak(center);
+      soundEngine.playHeavySkill('dark');
+      this.camShake = Math.max(this.camShake, 0.3);
+    } else if (skill.id === 'grimtooth') {
+      this.startPlayerAnim('cast', 0.42);
+      this.vfx.spawnEarthSpikes(center, skill.aoeRadius, '#ca8a04');
+      soundEngine.playHeavySkill('phys');
+      this.camShake = Math.max(this.camShake, 0.25);
+    } else if (skill.id === 'soul_destroyer') {
+      this.startPlayerAnim('rapid_shot', 0.46);
+      this.vfx.spawnArrowProjectile(this.playerPos, center, true, 1.3, '#38bdf8');
+      this.vfx.spawnGravityField(center, 2.8, '#38bdf8');
+      soundEngine.playHeavySkill('ice');
+      this.camShake = Math.max(this.camShake, 0.3);
     }
 
     // Apply Skill Damage (Single or AoE)
@@ -2048,20 +2916,22 @@ export class GameEngine {
 
     victims.forEach((m, vIdx) => {
       for (let h = 0; h < skill.hits; h++) {
-        const delay = h * 110;
+        const delay = h * 95;
         setTimeout(() => {
           if (this.disposed || m.dead) return;
-          const isMagic = job === 'mage' || (job === 'priest' && skill.id !== 'asura_strike');
           const baseStat =
-            skill.id === 'asura_strike'
+            skill.id === 'asura_strike' || skill.id === 'soul_destroyer'
               ? derived.atk + derived.matk * 0.8
               : isMagic
                 ? derived.matk
                 : derived.atk;
           const forceCrit =
             job === 'swordsman' ||
+            job === 'assassin' ||
             skill.id === 'sharp_shooting' ||
             skill.id === 'asura_strike' ||
+            skill.id === 'occult_impaction' ||
+            skill.id === 'cross_impact' ||
             Math.random() * 100 < derived.critRate;
           let dmg = Math.round(
             baseStat * skill.multiplier * skillPowerMul * (0.92 + Math.random() * 0.16)
@@ -2081,7 +2951,7 @@ export class GameEngine {
           if (vIdx < 2) {
             soundEngine.playHitImpact(forceCrit, isMagic);
           }
-          this.vfx.spawnHitBurst(m.mesh.position, forceCrit, ELEMENT_INFO[effectiveElement].color);
+          this.vfx.spawnHitBurst(m.mesh.position, forceCrit, arrowCol);
           this.applyLifesteal(derived, forceCrit ? 1.25 : 0.9);
           this.damageMonster(
             m,
@@ -2116,6 +2986,10 @@ export class GameEngine {
   }
 
   private findAttackTarget(maxRange: number): ActiveMonster | null {
+    const hasGates =
+      this.saveState.mapId === 'guild_war' &&
+      this.monsters.some((m) => m.templateId === 'woe_barricade' && !m.dead);
+
     if (this.targetMonsterUid) {
       const cur = this.monsters.find((m) => m.uid === this.targetMonsterUid && !m.dead);
       if (cur && cur.mesh.position.distanceTo(this.playerPos) <= maxRange + 8) {
@@ -2126,9 +3000,28 @@ export class GameEngine {
     let bestD = maxRange;
     for (const m of this.monsters) {
       if (m.dead) continue;
+      if (hasGates && m.templateId === 'emperium') continue;
       const d = m.mesh.position.distanceTo(this.playerPos);
       if (d < bestD) {
         bestD = d;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  private findBotOrAllyTarget(pos: THREE.Vector3, maxRange: number): ActiveMonster | null {
+    const isWoe = this.saveState.mapId === 'guild_war';
+    const hasGates = isWoe && this.monsters.some((m) => m.templateId === 'woe_barricade' && !m.dead);
+    let best: ActiveMonster | null = null;
+    let bestScore = maxRange;
+    for (const m of this.monsters) {
+      if (m.dead) continue;
+      if (hasGates && m.templateId === 'emperium') continue;
+      const d = m.mesh.position.distanceTo(pos);
+      const priorityBias = isWoe && m.templateId === 'woe_barricade' ? -4 : isWoe && m.templateId === 'emperium' ? -3 : 0;
+      if (d < maxRange && d + priorityBias < bestScore) {
+        bestScore = d + priorityBias;
         best = m;
       }
     }
@@ -2141,23 +3034,27 @@ export class GameEngine {
     isCrit: boolean,
     isHeal: boolean,
     skillLabel?: string,
-    isElementAdv = false
+    isElementAdv = false,
+    yOffset = 2.15
   ): void {
-    _proj.set(worldPos.x, worldPos.y + 1.9, worldPos.z);
+    _proj.set(worldPos.x, worldPos.y + yOffset, worldPos.z);
     _proj.project(this.camera);
     if (_proj.z > 1) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const sx = ((_proj.x + 1) / 2) * rect.width;
     const sy = ((-_proj.y + 1) / 2) * rect.height;
     this.hitComboCounter = (this.hitComboCounter + 1) % 4;
-    const lanes = [-52, 52, -26, 26, 0];
+    const lanes = [-26, 26, -13, 13, 0];
     const laneX = lanes[this.damageSideIdx % lanes.length];
     this.damageSideIdx = (this.damageSideIdx + 1) % lanes.length;
 
+    const finalX = Math.max(48, Math.min(rect.width - 48, sx + laneX + (Math.random() - 0.5) * 6));
+    const finalY = Math.max(48, sy - this.hitComboCounter * 16);
+
     this.callbacks.onFloatingDamage({
       id: this.nextDamageId++,
-      x: sx + laneX + (Math.random() - 0.5) * 8,
-      y: sy - this.hitComboCounter * 18,
+      x: finalX,
+      y: finalY,
       amount,
       isCrit,
       isHeal,
@@ -2180,13 +3077,36 @@ export class GameEngine {
     const derived = this.getDerived();
     const isPlayerHit = attackerName === this.saveState.customization.name;
     let finalDmg = dmg;
-    if (m.isMvp) {
-      const baseArmorMul = m.phase === 2 ? 0.8 : 0.88;
+    if (m.templateId === 'emperium') {
+      const gatesAlive = this.monsters.some((g) => g.templateId === 'woe_barricade' && !g.dead);
+      if (gatesAlive) {
+        finalDmg = Math.max(10, Math.round(dmg * 0.05));
+        if (isPlayerHit && this.woeGateWarnCd <= 0) {
+          this.woeGateWarnCd = 3.2;
+          this.callbacks.onChat({
+            sender: 'War of Emperium',
+            text: '🛡️ หิน Emperium ถูกเกราะอาคมป้องกัน! จงทำลายป้อมปราการ (Gate Barricade) ทั้ง 5 ด่านก่อน!',
+            type: 'system',
+          });
+        }
+      }
+    } else if (m.isMvp) {
+      const baseArmorMul = m.phase === 2 ? 0.28 : 0.42;
       const armorMul =
         isPlayerHit && isMagicHit && derived.magicPen > 0
-          ? baseArmorMul + (1 - baseArmorMul) * derived.magicPen + derived.magicPen * 0.28
+          ? baseArmorMul + (1 - baseArmorMul) * derived.magicPen * 0.65
           : baseArmorMul;
       finalDmg = Math.max(25, Math.round(dmg * armorMul));
+      // Attenuate random world adventurers so they never insta-melt MVP bosses
+      const isAllyOrPlayer = isPlayerHit || this.aiAllies.some((a) => a.name === attackerName);
+      if (!isAllyOrPlayer) {
+        finalDmg = Math.round(finalDmg * 0.38);
+      }
+      // Per-hit durability soft cap so bosses give a genuine multi-second fight
+      const isUltHit = Boolean(skillLabel && /Asura|Spiral|Sharp|Cross|Meteor|Gravity|Judex/i.test(skillLabel));
+      const perHitCapPct = isUltHit ? 0.022 : m.phase === 2 ? 0.0085 : 0.012;
+      const perHitCap = Math.max(220, Math.round(m.maxHp * perHitCapPct));
+      finalDmg = Math.min(finalDmg, perHitCap);
     } else if (isPlayerHit && isMagicHit && derived.magicPen > 0) {
       finalDmg = Math.round(dmg * (1 + derived.magicPen * 0.28));
     }
@@ -2194,7 +3114,8 @@ export class GameEngine {
     m.hitFlash = 0.16;
     m.damageContributors[attackerName] = (m.damageContributors[attackerName] || 0) + finalDmg;
 
-    this.emitFloatingNumber(m.mesh.position, finalDmg, isCrit, false, skillLabel, isElementAdv);
+    const headHeight = (m.mesh.userData.headHeight as number | undefined) ?? (m.isMvp ? 4.4 : 2.35);
+    this.emitFloatingNumber(m.mesh.position, finalDmg, isCrit, false, skillLabel, isElementAdv, headHeight + 0.45);
 
     if (m.hp <= 0) {
       this.handleMonsterDeath(m);
@@ -2211,6 +3132,8 @@ export class GameEngine {
       'golden_windbow',
       'golden_staff',
       'golden_scepter',
+      'golden_asura_fists',
+      'golden_katar',
       'baphomet_card',
       'eddga_card',
       'poring_card',
@@ -2222,11 +3145,15 @@ export class GameEngine {
       'golden_windbow',
       'golden_staff',
       'golden_scepter',
+      'golden_asura_fists',
+      'golden_katar',
       'eddga_card',
       'poring_card',
       'executioner_blade',
       'rudra_bow',
       'lich_bone_wand',
+      'combo_claws',
+      'infiltrator_katar',
       'devil_horns_item',
       'poring_hat_item',
     ];
@@ -2253,9 +3180,30 @@ export class GameEngine {
   private handleMonsterDeath(m: ActiveMonster): void {
     m.dead = true;
     m.mesh.visible = false;
-    m.respawnTimer = m.isMvp ? 300 : 7;
+    m.respawnTimer = m.isWoeDefender ? 14 : m.isMvp ? 300 : 7;
     if (this.targetMonsterUid === m.uid) {
       this.targetMonsterUid = null;
+    }
+
+    if (m.isWoeDefender) {
+      this.woeDefendersDefeated++;
+      this.saveState.guildWarCoins = (this.saveState.guildWarCoins ?? 0) + 3;
+      this.vfx.spawnHitBurst(m.mesh.position, true, '#ef4444');
+      this.callbacks.onChat({
+        sender: 'War of Emperium',
+        text: `⚔️ สังหาร ${m.name} สำเร็จ! (+3 เหรียญกิลด์วอร์)`,
+        type: 'combat',
+      });
+    }
+
+    if (m.templateId === 'woe_barricade') {
+      this.vfx.spawnMvpExplosion(m.mesh.position);
+      soundEngine.playMvpSpawn();
+      this.callbacks.onChat({
+        sender: 'War of Emperium',
+        text: '💥 ป้อมปราการกิลด์ถูกทำลายแล้ว! บุกทะลวงเข้าไปตีหิน Emperium ได้เลย!',
+        type: 'mvp',
+      });
     }
 
     const partyBonus = 1 + this.aiAllies.length * 0.12;
@@ -2324,6 +3272,12 @@ export class GameEngine {
     }
     if (this.saveState.settings.autoSellJunk) {
       this.callbacks.onAutoSellJunk?.();
+    }
+
+    if (m.templateId === 'emperium' && this.saveState.mapId === 'guild_war') {
+      this.handleGuildWarVictory(m.mesh.position);
+      this.callbacks.onSaveRequest();
+      return;
     }
 
     if (m.isMvp) {
@@ -2408,13 +3362,13 @@ export class GameEngine {
           type: 'mvp',
         });
       }
-    } else if (mapDef.isInstance) {
+    } else if (mapDef.isInstance && this.saveState.mapId !== 'guild_war') {
       const anyAlive = this.monsters.some((mob) => !mob.dead);
       if (!anyAlive) {
         if (this.instanceWave < this.instanceMaxWaves) {
           this.instanceWave++;
           setTimeout(() => {
-            if (!this.disposed && MAPS[this.saveState.mapId].isInstance && this.saveState.mapId !== 'endless_tower') {
+            if (!this.disposed && MAPS[this.saveState.mapId].isInstance && this.saveState.mapId !== 'endless_tower' && this.saveState.mapId !== 'guild_war') {
               this.spawnInstanceWave(this.saveState.mapId, this.instanceWave);
             }
           }, 1500);
@@ -2427,6 +3381,126 @@ export class GameEngine {
         }
       }
     }
+  }
+
+  private handleGuildWarVictory(emperiumPos: THREE.Vector3): void {
+    this.woeActive = false;
+    this.woeCastleConquered = true;
+    this.slowMoTimer = 1.8;
+    this.vfx.spawnMvpExplosion(emperiumPos);
+    soundEngine.playMvpVictory();
+
+    // Silence remaining defending bots
+    this.monsters.forEach((other) => {
+      if (other.isWoeDefender && !other.dead) {
+        other.dead = true;
+        other.mesh.visible = false;
+      }
+    });
+
+    const firstCapture = !this.saveState.isCastleLord;
+    this.saveState.isCastleLord = true;
+    this.saveState.guildWarWins = (this.saveState.guildWarWins ?? 0) + 1;
+
+    const timeUsedSec = Math.max(1, Math.round(480 - this.woeTimerSec));
+    const coinsEarned = 110 + Math.min(90, this.woeDefendersDefeated * 2) + (firstCapture ? 45 : 0);
+    const zenyEarned = 55000 + this.saveState.baseLv * 650;
+
+    this.saveState.guildWarCoins = (this.saveState.guildWarCoins ?? 0) + coinsEarned;
+    this.saveState.zeny += zenyEarned;
+    this.callbacks.onLootItem('', zenyEarned);
+
+    const bonusItemIds: string[] = [
+      'oridecon',
+      'oridecon',
+      'oridecon',
+      'elunium',
+      'elunium',
+      'elunium',
+      'yggdrasil_berry',
+      'yggdrasil_berry',
+    ];
+    const rarePool = [
+      'valkyrie_card',
+      'morroc_card',
+      'seyren_card',
+      'dark_lord_card',
+      'plate_armor',
+      'valkyrie_armor',
+      'morroc_mantle',
+      'tyrfing_mythic',
+      'dragon_wing_bow',
+      'chronos_staff',
+      'mjolnir_hammer',
+      'valkyrie_wings_item',
+      'golden_excalibur',
+      'golden_windbow',
+      'golden_staff',
+      'golden_scepter',
+    ];
+    if (Math.random() < 0.3) {
+      bonusItemIds.push(rarePool[Math.floor(Math.random() * rarePool.length)]);
+    }
+    bonusItemIds.forEach((itemId) => this.callbacks.onLootItem(itemId, 0));
+
+    const bonusItems = bonusItemIds.map((itemId) => {
+      const tpl = ITEM_CATALOG[itemId];
+      return {
+        itemId,
+        thaiName: tpl ? tpl.thaiName : itemId,
+        rarity: tpl ? tpl.rarity : ('common' as const),
+      };
+    });
+
+    this.rebuildPlayerMesh();
+    this.callbacks.onMvpBanner(this.saveState.customization.name, 'Emperium Castle');
+    this.callbacks.onChat({
+      sender: 'War of Emperium',
+      text: `👑 ชัยชนะ 3 vs 50! ${this.saveState.customization.name} ตีหิน Emperium แตกสำเร็จ ได้รับฉายา [เจ้าปราสาท] และหีบสมบัติกิลด์วอร์!`,
+      type: 'mvp',
+    });
+    this.callbacks.onGuildWarResult?.({
+      won: true,
+      timeUsedSec,
+      defendersDefeated: this.woeDefendersDefeated,
+      coinsEarned,
+      zenyEarned,
+      bonusItems,
+      firstCapture,
+    });
+    this.callbacks.onSaveRequest();
+  }
+
+  private handleGuildWarDefeat(): void {
+    this.woeActive = false;
+    const coinsEarned = 20 + Math.min(35, this.woeDefendersDefeated);
+    const zenyEarned = 9000;
+    this.saveState.guildWarCoins = (this.saveState.guildWarCoins ?? 0) + coinsEarned;
+    this.saveState.zeny += zenyEarned;
+    this.callbacks.onLootItem('', zenyEarned);
+    this.callbacks.onLootItem('oridecon', 0);
+    const oriTpl = ITEM_CATALOG.oridecon;
+    this.callbacks.onChat({
+      sender: 'War of Emperium',
+      text: '⏱️ หมดเวลา 8 นาที! การบุกชิงปราสาทสิ้นสุดลง ได้รับเหรียญปลอบใจจากการร่วมรบ',
+      type: 'system',
+    });
+    this.callbacks.onGuildWarResult?.({
+      won: false,
+      timeUsedSec: 480,
+      defendersDefeated: this.woeDefendersDefeated,
+      coinsEarned,
+      zenyEarned,
+      bonusItems: [
+        {
+          itemId: 'oridecon',
+          thaiName: oriTpl ? oriTpl.thaiName : 'Oridecon',
+          rarity: oriTpl ? oriTpl.rarity : 'uncommon',
+        },
+      ],
+      firstCapture: false,
+    });
+    this.callbacks.onSaveRequest();
   }
 
   private spawnLoot(x: number, z: number, itemId?: string, zenyAmount?: number): void {
@@ -2633,6 +3707,11 @@ export class GameEngine {
       } else if (job === 'mage' || job === 'priest') {
         char.rightArm.rotation.x = -2.2 + Math.sin(time * 18) * 0.4;
         char.leftArm.rotation.x = -1.9;
+      } else if (job === 'monk' || job === 'assassin') {
+        char.bodyPivot.rotation.y = Math.sin(time * 28) * 0.55;
+        char.bodyPivot.rotation.x = 0.2;
+        char.rightArm.rotation.x = -1.95 + Math.sin(time * 32) * 1.1;
+        char.leftArm.rotation.x = -1.95 - Math.sin(time * 32) * 1.1;
       } else {
         char.bodyPivot.rotation.y = Math.sin(time * 24) * 0.45;
         char.bodyPivot.rotation.x = 0.16;
@@ -2906,16 +3985,18 @@ export class GameEngine {
             ? 0.02
             : 0.0075;
     }
-    this.sunLight.intensity = isDungeon ? 0.62 : 0.5 + dayFactor * 1.32;
+    this.sunLight.intensity = isDungeon ? 0.62 : 0.42 + dayFactor * 0.92;
     this.sunLight.position.set(
       this.playerPos.x + Math.cos(sunAngle) * 32,
       18 + dayFactor * 28,
       this.playerPos.z + 24
     );
     this.sunLight.target.position.copy(this.playerPos);
-    this.hemiLight.intensity = isDungeon ? 0.48 : 0.45 + dayFactor * 0.48;
+    this.hemiLight.intensity = isDungeon ? 0.46 : 0.38 + dayFactor * 0.34;
+    this.rimLight.intensity = isDungeon ? 0.32 : 0.28 + (1 - dayFactor) * 0.2;
     this.nightLights.forEach((l) => {
-      l.intensity = 7 + Math.sin(elapsed * 8) * 1.5;
+      const basePt = isDungeon ? 6.5 : Math.max(0.4, (1 - dayFactor * 0.85) * 4.5);
+      l.intensity = basePt + Math.sin(elapsed * 8) * 0.65;
     });
 
     // Water & Cloud Animation
@@ -2925,7 +4006,10 @@ export class GameEngine {
     }
     this.animatableProps.forEach((c, idx) => {
       c.position.x += dt * (0.6 + (idx % 3) * 0.2);
-      if (c.position.x > 85) c.position.x = -85;
+      if (c.position.x > 88) c.position.x = -88;
+    });
+    this.windmillSails.forEach((sails, idx) => {
+      sails.rotation.z -= dt * (0.55 + (idx % 2) * 0.12);
     });
     if (this.ambientParticles) {
       this.ambientParticles.rotation.y += dt * 0.03;
@@ -2939,6 +4023,27 @@ export class GameEngine {
       }
     });
     if (this.blessingTimer > 0) this.blessingTimer = Math.max(0, this.blessingTimer - rawDt);
+    (Object.keys(this.activeBuffTimers) as SkillBuffType[]).forEach((b) => {
+      if (this.activeBuffTimers[b] > 0) {
+        this.activeBuffTimers[b] = Math.max(0, this.activeBuffTimers[b] - rawDt);
+      }
+    });
+    (Object.keys(this.playerDebuffs) as DebuffType[]).forEach((d) => {
+      if (this.playerDebuffs[d] > 0) {
+        this.playerDebuffs[d] = Math.max(0, this.playerDebuffs[d] - rawDt);
+      }
+    });
+    if (this.playerDebuffs.bleed > 0) {
+      const bleedDmg = derived.maxHp * 0.022 * rawDt;
+      this.saveState.hp = Math.max(1, this.saveState.hp - bleedDmg);
+      this.bleedTickAccum += rawDt;
+      if (this.bleedTickAccum >= 1.0) {
+        this.bleedTickAccum = 0;
+        this.emitFloatingNumber(this.playerPos, Math.max(1, Math.round(derived.maxHp * 0.022)), false, false, 'BLEED');
+      }
+    } else {
+      this.bleedTickAccum = 0;
+    }
     if (this.attackCooldown > 0) this.attackCooldown = Math.max(0, this.attackCooldown - dt);
     if (this.swingAnimTimer > 0) this.swingAnimTimer = Math.max(0, this.swingAnimTimer - rawDt);
     if (this.castAnimTimer > 0) this.castAnimTimer = Math.max(0, this.castAnimTimer - rawDt);
@@ -2955,6 +4060,15 @@ export class GameEngine {
     if (this.autoHealHpCd > 0) this.autoHealHpCd = Math.max(0, this.autoHealHpCd - rawDt);
     if (this.autoHealSpCd > 0) this.autoHealSpCd = Math.max(0, this.autoHealSpCd - rawDt);
     if (this.inCombatTimer > 0) this.inCombatTimer = Math.max(0, this.inCombatTimer - rawDt);
+    if (this.woeGateWarnCd > 0) this.woeGateWarnCd = Math.max(0, this.woeGateWarnCd - rawDt);
+
+    // 2b. War of Emperium 5-Minute Siege Timer
+    if (this.saveState.mapId === 'guild_war' && this.woeActive) {
+      this.woeTimerSec = Math.max(0, this.woeTimerSec - rawDt);
+      if (this.woeTimerSec <= 0) {
+        this.handleGuildWarDefeat();
+      }
+    }
 
     this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + dt * (mapDef.isTown ? 35 : 8));
     this.saveState.sp = Math.min(derived.maxSp, this.saveState.sp + dt * (mapDef.isTown ? 14 : 4.5));
@@ -3018,7 +4132,7 @@ export class GameEngine {
     if (this.saveState.mvpTimerSec <= 0) {
       this.saveState.mvpTimerSec = 300;
       const targetMapId: MapId = mapDef.isTown ? 'prontera_field' : this.saveState.mapId;
-      if (targetMapId === this.saveState.mapId && mapDef.mvpBossId) {
+      if (targetMapId === this.saveState.mapId && mapDef.mvpBossId && this.saveState.mapId !== 'guild_war') {
         const alreadyAlive = this.monsters.some((m) => m.isMvp && !m.dead);
         if (!alreadyAlive) {
           this.spawnMonster(mapDef.mvpBossId, 12);
@@ -3172,7 +4286,17 @@ export class GameEngine {
         const dist = Math.hypot(dx, dz);
         const job = this.saveState.customization.job;
         const atkRange =
-          job === 'archer' ? 16.0 : job === 'mage' ? 15.0 : job === 'priest' ? 12.0 : 2.6;
+          job === 'archer'
+            ? 16.0
+            : job === 'mage'
+              ? 15.0
+              : job === 'priest'
+                ? 12.0
+                : job === 'monk'
+                  ? 2.9
+                  : job === 'assassin'
+                    ? 2.8
+                    : 2.6;
         this.playerYaw = Math.atan2(dx, dz);
 
         if (dist > atkRange) {
@@ -3187,9 +4311,9 @@ export class GameEngine {
           // Perform Auto-Attack!
           this.attackCooldown = 1 / derived.attackSpeed;
           const isMagicJob = job === 'mage' || job === 'priest';
-          if (job === 'swordsman') {
+          if (job === 'swordsman' || job === 'monk' || job === 'assassin') {
             this.swingComboStep = (this.swingComboStep + 1) % 2;
-            const swingDur = Math.min(0.26, Math.max(0.16, this.attackCooldown * 0.8));
+            const swingDur = Math.min(0.24, Math.max(0.14, this.attackCooldown * 0.78));
             this.swingAnimTimer = swingDur;
             this.startPlayerAnim(this.swingComboStep === 0 ? 'slash' : 'slash_alt', swingDur);
           } else if (job === 'archer') {
@@ -3222,9 +4346,10 @@ export class GameEngine {
             soundEngine.playSlash();
           }
 
+          const imbue = this.saveState.activeArrowElement || 'neutral';
           const atkElement: ElementType =
-            job === 'archer'
-              ? this.saveState.activeArrowElement || 'neutral'
+            imbue !== 'neutral'
+              ? imbue
               : job === 'mage'
                 ? 'fire'
                 : job === 'priest'
@@ -3239,23 +4364,25 @@ export class GameEngine {
             this.saveState.sp = Math.min(derived.maxSp, this.saveState.sp + derived.spOnHit);
           }
 
-          if (job === 'swordsman') {
-            this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, isCrit);
-            this.vfx.spawnHitBurst(target.mesh.position, isCrit, '#fbbf24');
+          const elCol = ELEMENT_INFO[atkElement].color;
+          if (job === 'swordsman' || job === 'monk' || job === 'assassin') {
+            const arcCol =
+              imbue !== 'neutral'
+                ? elCol
+                : job === 'monk'
+                  ? '#fb923c'
+                  : job === 'assassin'
+                    ? '#c084fc'
+                    : '#fbbf24';
+            this.vfx.spawnSlashArc(this.playerPos, this.playerYaw, isCrit, arcCol);
+            this.vfx.spawnHitBurst(target.mesh.position, isCrit, arcCol);
             soundEngine.playHitImpact(isCrit, false);
           } else if (job === 'archer') {
-            this.vfx.spawnArrowProjectile(
-              this.playerPos,
-              target.mesh.position,
-              isCrit,
-              1,
-              ELEMENT_INFO[atkElement].color
-            );
+            this.vfx.spawnArrowProjectile(this.playerPos, target.mesh.position, isCrit, 1, elCol);
             const hitPos = target.mesh.position.clone();
-            const burstCol = ELEMENT_INFO[atkElement].color;
             setTimeout(() => {
               if (!this.disposed) {
-                this.vfx.spawnHitBurst(hitPos, isCrit, burstCol);
+                this.vfx.spawnHitBurst(hitPos, isCrit, elCol);
                 soundEngine.playHitImpact(isCrit, false);
               }
             }, 110);
@@ -3264,13 +4391,13 @@ export class GameEngine {
             const hitPos = target.mesh.position.clone();
             setTimeout(() => {
               if (!this.disposed) {
-                this.vfx.spawnHitBurst(hitPos, isCrit, '#f97316');
+                this.vfx.spawnHitBurst(hitPos, isCrit, imbue !== 'neutral' ? elCol : '#f97316');
                 soundEngine.playHitImpact(isCrit, true);
               }
             }, 130);
           } else {
             this.vfx.spawnHolyLight(target.mesh.position);
-            this.vfx.spawnHitBurst(target.mesh.position, isCrit, '#fde047');
+            this.vfx.spawnHitBurst(target.mesh.position, isCrit, imbue !== 'neutral' ? elCol : '#fde047');
             soundEngine.playHitImpact(isCrit, true);
           }
 
@@ -3293,7 +4420,7 @@ export class GameEngine {
                 other.uid !== target.uid &&
                 other.mesh.position.distanceTo(target.mesh.position) <= 2.5
               ) {
-                const { mult: splashElMult, isAdvantage: splashAdv } = getElementMultiplier('fire', other.element);
+                const { mult: splashElMult, isAdvantage: splashAdv } = getElementMultiplier(atkElement, other.element);
                 this.damageMonster(
                   other,
                   Math.round(dmg * 0.55 * splashElMult),
@@ -3307,51 +4434,45 @@ export class GameEngine {
             });
           }
 
-          // Auto-Battle smart skill rotation (uses all unlocked skills 1–5!)
+          // Auto-Battle smart skill rotation (uses all unlocked 1–7 skills including cleanse & buffs!)
           if (this.saveState.settings.autoBattle && this.autoSkillStagger <= 0) {
             const jobSkills = SKILLS_BY_JOB[job];
             const tier = this.saveState.jobTier ?? 1;
-            if (job === 'priest') {
-              if (
-                this.saveState.hp < derived.maxHp * 0.75 &&
-                (this.skillCooldowns[jobSkills[0].id] || 0) <= 0 &&
-                this.saveState.sp >= jobSkills[0].spCost
-              ) {
-                this.triggerSkill(1);
-                this.autoSkillStagger = 0.4;
-              } else if (
-                this.blessingTimer <= 2 &&
-                (this.skillCooldowns[jobSkills[1].id] || 0) <= 0 &&
-                this.saveState.sp >= jobSkills[1].spCost
-              ) {
-                this.triggerSkill(2);
-                this.autoSkillStagger = 0.4;
-              } else {
-                for (const hk of [5, 4, 3]) {
-                  const sk = jobSkills[hk - 1];
-                  if (
-                    sk &&
-                    (!sk.requiredTier || tier >= sk.requiredTier) &&
-                    (this.skillCooldowns[sk.id] || 0) <= 0 &&
-                    this.saveState.sp >= sk.spCost
-                  ) {
-                    this.triggerSkill(hk);
-                    this.autoSkillStagger = 0.4;
-                    break;
-                  }
-                }
-              }
-            } else {
-              for (const hotkey of [5, 4, 3, 2, 1]) {
+            const hasDebuff = (Object.values(this.playerDebuffs) as number[]).some((v) => v > 0);
+            const isSilenced = this.playerDebuffs.silence > 0;
+            const healSkill = jobSkills.find((s) => s.isHeal && !s.buffType && (!s.requiredTier || tier >= s.requiredTier));
+            const buffSkill = jobSkills.find((s) => s.buffType && (!s.requiredTier || tier >= s.requiredTier));
+
+            if (
+              healSkill &&
+              (this.saveState.hp < derived.maxHp * 0.72 || (hasDebuff && healSkill.isCleanse)) &&
+              (this.skillCooldowns[healSkill.id] || 0) <= 0 &&
+              this.saveState.sp >= healSkill.spCost
+            ) {
+              this.triggerSkill(healSkill.hotkey);
+              this.autoSkillStagger = 0.45;
+            } else if (
+              buffSkill &&
+              buffSkill.buffType &&
+              ((this.activeBuffTimers[buffSkill.buffType] ?? 0) <= 2 || (hasDebuff && buffSkill.isCleanse)) &&
+              (this.skillCooldowns[buffSkill.id] || 0) <= 0 &&
+              this.saveState.sp >= buffSkill.spCost
+            ) {
+              this.triggerSkill(buffSkill.hotkey);
+              this.autoSkillStagger = 0.45;
+            } else if (!isSilenced) {
+              for (const hotkey of [5, 4, 6, 3, 2, 1, 7]) {
                 const sk = jobSkills[hotkey - 1];
                 if (
                   sk &&
+                  !sk.isBuff &&
+                  !sk.isHeal &&
                   (!sk.requiredTier || tier >= sk.requiredTier) &&
                   (this.skillCooldowns[sk.id] || 0) <= 0 &&
                   this.saveState.sp >= sk.spCost
                 ) {
                   this.triggerSkill(hotkey);
-                  this.autoSkillStagger = 0.4;
+                  this.autoSkillStagger = 0.42;
                   break;
                 }
               }
@@ -3440,30 +4561,43 @@ export class GameEngine {
       }
     }
 
-    // 6. Monsters AI, Telegraphed Boss Skills & Respawn
+    // 6. Monsters AI, Telegraphed Boss Skills, WoE Defenders & Respawn
     for (const m of this.monsters) {
       if (m.dead) {
-        if (!mapDef.isInstance) {
+        const canRespawn =
+          (!mapDef.isInstance && !m.isWoeDefender) ||
+          (this.saveState.mapId === 'guild_war' && this.woeActive && !this.woeCastleConquered && m.isWoeDefender);
+        if (canRespawn) {
           m.respawnTimer -= rawDt;
           if (m.respawnTimer <= 0) {
-            const tpl = MONSTERS[m.templateId];
-            const lvScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.28 : 1;
-            const rewardScale = tpl.isMvp ? 1 + Math.max(0, this.saveState.baseLv - 1) * 0.12 : 1;
-            const scaledMaxHp = Math.round(tpl.maxHp * lvScale);
-            m.dead = false;
-            m.lv = tpl.isMvp ? Math.max(tpl.lv, this.saveState.baseLv + 5) : tpl.lv;
-            m.hp = scaledMaxHp;
-            m.maxHp = scaledMaxHp;
-            m.exp = Math.round(tpl.exp * rewardScale);
-            m.jobExp = Math.round(tpl.jobExp * rewardScale);
-            m.zenyMin = Math.round(tpl.zenyMin * rewardScale);
-            m.zenyMax = Math.round(tpl.zenyMax * rewardScale);
-            m.damageContributors = {};
-            m.skillCd = 4.5;
-            m.fightTime = 0;
-            m.phase = 1;
-            m.mesh.position.set(m.homeX, 0, m.homeZ);
-            m.mesh.visible = true;
+            if (m.isWoeDefender) {
+              m.dead = false;
+              m.hp = m.maxHp;
+              m.damageContributors = {};
+              m.defenderSkillCd = 2.5;
+              m.mesh.position.set(m.homeX, 0, m.homeZ);
+              m.mesh.visible = true;
+              this.vfx.spawnBlessingAura(m.mesh.position, 0.7);
+            } else {
+              const tpl = MONSTERS[m.templateId];
+              const { hpScale, rewardScale } = this.getMvpScale(tpl);
+              const scaledMaxHp = Math.round(tpl.maxHp * hpScale);
+              m.dead = false;
+              m.lv = tpl.isMvp ? Math.max(tpl.lv, this.saveState.baseLv + 5) : tpl.lv;
+              m.hp = scaledMaxHp;
+              m.maxHp = scaledMaxHp;
+              m.atk = tpl.isMvp ? Math.round(tpl.atk * (1 + Math.max(0, this.saveState.baseLv - 20) * 0.03)) : tpl.atk;
+              m.exp = Math.round(tpl.exp * rewardScale);
+              m.jobExp = Math.round(tpl.jobExp * rewardScale);
+              m.zenyMin = Math.round(tpl.zenyMin * rewardScale);
+              m.zenyMax = Math.round(tpl.zenyMax * rewardScale);
+              m.damageContributors = {};
+              m.skillCd = 4.5;
+              m.fightTime = 0;
+              m.phase = 1;
+              m.mesh.position.set(m.homeX, 0, m.homeZ);
+              m.mesh.visible = true;
+            }
           }
         }
         continue;
@@ -3472,11 +4606,132 @@ export class GameEngine {
       if (m.hitFlash > 0) {
         m.hitFlash = Math.max(0, m.hitFlash - rawDt);
         const flinch = m.hitFlash / 0.16;
-        m.mesh.scale.set(1 + flinch * 0.16, 1 - flinch * 0.11, 1 + flinch * 0.16);
+        const scaleBump = m.templateId === 'woe_barricade' || m.templateId === 'emperium' ? 0.04 : 0.16;
+        m.mesh.scale.set(1 + flinch * scaleBump, 1 - flinch * (scaleBump * 0.65), 1 + flinch * scaleBump);
       } else {
         m.mesh.scale.setScalar(1);
       }
       if (m.attackCd > 0) m.attackCd -= dt;
+
+      // Guild War Fortress Barricades & Emperium are stationary structures
+      if (m.templateId === 'woe_barricade' || m.templateId === 'emperium') {
+        if (m.templateId === 'emperium') {
+          m.mesh.rotation.y += rawDt * 0.45;
+        }
+        continue;
+      }
+
+      // Guild War Elite Defender AI (Deadlier stats, High-Class bursts, & Priest heals!)
+      if (m.isWoeDefender && m.defenderChar && m.defenderJob) {
+        const dJob = m.defenderJob;
+        m.defenderSkillCd = Math.max(0, (m.defenderSkillCd ?? 3) - dt);
+        let defMoving = false;
+        let defSwinging = false;
+        let defCasting = false;
+
+        const dToPlayer = m.mesh.position.distanceTo(this.playerPos);
+
+        if (dJob === 'priest' && m.defenderSkillCd <= 0 && dToPlayer < 45) {
+          const injuredAlly = this.monsters.find(
+            (other) => other.isWoeDefender && !other.dead && other.hp < other.maxHp * 0.82 && other.mesh.position.distanceTo(m.mesh.position) < 22
+          );
+          const emp = this.monsters.find((other) => other.templateId === 'emperium' && !other.dead && other.hp < other.maxHp);
+          if (injuredAlly || emp) {
+            m.defenderSkillCd = 4.5;
+            defCasting = true;
+            if (injuredAlly) {
+              const healVal = Math.round(injuredAlly.maxHp * 0.16);
+              injuredAlly.hp = Math.min(injuredAlly.maxHp, injuredAlly.hp + healVal);
+              this.vfx.spawnHealPillar(injuredAlly.mesh.position, 0.75);
+              this.emitFloatingNumber(injuredAlly.mesh.position, healVal, false, true, 'DEF HEAL', false, 2.5);
+            } else if (emp) {
+              const healVal = 5200;
+              emp.hp = Math.min(emp.maxHp, emp.hp + healVal);
+              this.vfx.spawnHealPillar(emp.mesh.position, 0.75);
+            }
+          }
+        }
+
+        if (dToPlayer < 32) {
+          const dx = this.playerPos.x - m.mesh.position.x;
+          const dz = this.playerPos.z - m.mesh.position.z;
+          m.mesh.rotation.y = Math.atan2(dx, dz);
+          const reach =
+            dJob === 'swordsman' || dJob === 'monk' || dJob === 'assassin'
+              ? 2.7
+              : dJob === 'archer'
+                ? 14.0
+                : 11.5;
+          if (dToPlayer > reach) {
+            this.moveWithCollision(m.mesh.position, (dx / dToPlayer) * m.speed * dt, (dz / dToPlayer) * m.speed * dt, mapDef.bounds);
+            defMoving = true;
+          } else if (m.defenderSkillCd <= 0 && dJob !== 'priest') {
+            m.defenderSkillCd = 3.4 + Math.random() * 1.1;
+            defCasting = true;
+            if (dJob === 'swordsman' || dJob === 'monk' || dJob === 'assassin') {
+              this.vfx.spawnWeaponTrailRing(m.mesh.position, m.mesh.rotation.y, '#ef4444', 3.0, 0.75);
+            } else if (dJob === 'archer') {
+              this.vfx.spawnArrowProjectile(m.mesh.position, this.playerPos, true, 0.8, '#ef4444');
+            } else {
+              this.vfx.spawnLightningStorm(this.playerPos, 3.8, '#ef4444', 0.7);
+            }
+            if (this.dodgeIFrameTimer > 0) {
+              this.emitFloatingNumber(this.playerPos, 0, true, true, 'EVADED!');
+            } else {
+              const rawDmg = Math.max(220, m.atk * 1.95 - derived.def * 0.42);
+              const skillDmg = Math.max(120, Math.round(rawDmg * (1 - derived.dmgReducePct)));
+              this.saveState.hp = Math.max(0, this.saveState.hp - skillDmg);
+              const skillTag =
+                dJob === 'swordsman'
+                  ? 'BOWLING BASH!'
+                  : dJob === 'archer'
+                    ? 'SHARP SHOT!'
+                    : dJob === 'monk'
+                      ? 'ASURA FIST!'
+                      : dJob === 'assassin'
+                        ? 'CROSS IMPACT!'
+                        : 'LORD VERMILION!';
+              this.emitFloatingNumber(this.playerPos, skillDmg, true, false, skillTag);
+              if (Math.random() < 0.28) {
+                const debPool: DebuffType[] = ['armor_break', 'slow', 'bleed'];
+                this.applyDebuff(debPool[Math.floor(Math.random() * debPool.length)], 5.5);
+              }
+              if (this.saveState.hp <= 0) {
+                this.handlePlayerDefeat(derived);
+                return;
+              }
+            }
+          } else if (m.attackCd <= 0) {
+            m.attackCd = dJob === 'archer' || dJob === 'assassin' ? 0.82 : 1.18;
+            defSwinging = true;
+            if (dJob === 'swordsman' || dJob === 'monk' || dJob === 'assassin') {
+              this.vfx.spawnSlashArc(m.mesh.position, m.mesh.rotation.y, false, '#ef4444', 0.65);
+            } else if (dJob === 'archer') {
+              this.vfx.spawnArrowProjectile(m.mesh.position, this.playerPos, false, 0.65, '#f87171');
+            } else if (dJob === 'mage') {
+              this.vfx.spawnMageFireball(m.mesh.position, this.playerPos, false, 0.65);
+            } else {
+              this.vfx.spawnHolyLight(this.playerPos, 0.65);
+            }
+            if (this.dodgeIFrameTimer > 0) {
+              this.emitFloatingNumber(this.playerPos, 0, false, true, 'EVADE!');
+            } else {
+              const rawDmg = Math.max(95, m.atk * 1.15 - derived.def * 0.38 + Math.random() * 45);
+              const dmg = Math.max(45, Math.round(rawDmg * (1 - derived.dmgReducePct)));
+              this.saveState.hp = Math.max(0, this.saveState.hp - dmg);
+              this.emitFloatingNumber(this.playerPos, dmg, false, false);
+              if (this.saveState.hp <= 0) {
+                this.handlePlayerDefeat(derived);
+                return;
+              }
+            }
+          }
+        }
+        if (dToPlayer < 38) {
+          this.animateCharacterLimbs(m.defenderChar, defMoving, elapsed, defSwinging, defCasting, 0, 'none', 0, dJob);
+        }
+        continue;
+      }
 
       const distToPlayer = m.mesh.position.distanceTo(this.playerPos);
       const engaged =
@@ -3531,6 +4786,10 @@ export class GameEngine {
             } else if (m.attackCd <= 0) {
               m.attackCd = 1.45;
               this.vfx.spawnSlashArc(m.mesh.position, m.mesh.rotation.y, false, '#ef4444');
+              if (distToPlayer < 4.5 && this.dodgeIFrameTimer <= 0 && Math.random() < 0.35) {
+                const shockPool: DebuffType[] = ['bleed', 'curse', 'slow'];
+                this.applyDebuff(shockPool[Math.floor(Math.random() * shockPool.length)], 6);
+              }
             }
           } else {
             // Patrol arena anchor instead of chasing the player
@@ -3559,9 +4818,14 @@ export class GameEngine {
           if (this.dodgeIFrameTimer > 0) {
             this.emitFloatingNumber(this.playerPos, 0, false, true, 'EVADE!');
           } else {
-            const dmg = Math.max(12, Math.round(m.atk - derived.def * 0.45 + Math.random() * 14));
+            const rawMobDmg = Math.max(16, m.atk - derived.def * 0.4 + Math.random() * 16);
+            const dmg = Math.max(10, Math.round(rawMobDmg * (1 - derived.dmgReducePct)));
             this.saveState.hp = Math.max(0, this.saveState.hp - dmg);
             this.emitFloatingNumber(this.playerPos, dmg, false, false);
+            if (m.lv >= 25 && Math.random() < 0.2) {
+              const mobDebs: DebuffType[] = ['bleed', 'slow', 'curse'];
+              this.applyDebuff(mobDebs[Math.floor(Math.random() * mobDebs.length)], 5);
+            }
             if (this.saveState.hp <= 0) {
               this.handlePlayerDefeat(derived);
               return;
@@ -3574,6 +4838,17 @@ export class GameEngine {
           m.templateId === 'poring' || m.templateId === 'king_poring'
             ? Math.abs(Math.sin(elapsed * 4 + m.homeX)) * 0.25
             : 0;
+      }
+
+      // Volumetric bouncy jelly squash-and-stretch physics for Poring & King Poring
+      if ((m.templateId === 'poring' || m.templateId === 'king_poring') && m.mesh.children[1]) {
+        const modelNode = m.mesh.children[1];
+        const baseScale = MONSTERS[m.templateId]?.scale || 1;
+        const jPhase = elapsed * 5.2 + m.homeX;
+        const jWave = Math.sin(jPhase);
+        const sy = 1 + jWave * 0.095;
+        const sxz = 1 / Math.sqrt(sy);
+        modelNode.scale.set(baseScale * sxz, baseScale * sy, baseScale * sxz);
       }
     }
 
@@ -3619,9 +4894,19 @@ export class GameEngine {
             this.emitFloatingNumber(this.playerPos, 0, true, true, 'EVADED!');
             soundEngine.playHeal();
           } else {
-            const heavyDmg = Math.max(160, Math.round(derived.maxHp * sk.damageRatio));
+            const heavyDmg = Math.max(120, Math.round(derived.maxHp * sk.damageRatio * (1 - derived.dmgReducePct * 0.65)));
             this.saveState.hp = Math.max(0, this.saveState.hp - heavyDmg);
             this.emitFloatingNumber(this.playerPos, heavyDmg, true, false, sk.skillName);
+            if (sk.skillName.includes('Meteor')) {
+              this.applyDebuff('bleed', 6);
+              this.applyDebuff('curse', 6);
+            } else if (sk.skillName.includes('Shadow')) {
+              this.applyDebuff('slow', 6);
+              this.applyDebuff('armor_break', 6);
+            } else {
+              this.applyDebuff('silence', 5);
+              this.applyDebuff('armor_break', 6);
+            }
             if (this.saveState.hp <= 0) {
               this.pendingBossSkills.splice(i, 1);
               this.handlePlayerDefeat(derived);
@@ -3664,10 +4949,13 @@ export class GameEngine {
       }
     }
 
-    // 8. AI Adventurers (10–15 Bots): 50% translucent VFX so boss red danger zones stay clear!
+    // 8. End-Game Scaled AI Adventurers & Guild War Vanguard Bots
     const activeMvp = this.monsters.find((m) => m.isMvp && !m.dead);
+    const isWoeMap = this.saveState.mapId === 'guild_war';
+    const botPowerBase = Math.max(240, Math.round(Math.max(derived.atk, derived.matk) * 0.42));
     this.bots.forEach((bot, idx) => {
       if (bot.attackCd > 0) bot.attackCd -= dt;
+      if (bot.skillCd > 0) bot.skillCd -= dt;
       bot.emoticonTimer -= rawDt;
       if (bot.emoticonTimer <= 0) {
         bot.emoticonTimer = 5 + Math.random() * 8;
@@ -3676,30 +4964,60 @@ export class GameEngine {
       const bPos = bot.char.root.position;
       let moving = false;
       let swinging = false;
+      const botTarget = isWoeMap ? this.findBotOrAllyTarget(bPos, 56) : activeMvp;
 
-      if (activeMvp) {
-        const dx = activeMvp.mesh.position.x - bPos.x;
-        const dz = activeMvp.mesh.position.z - bPos.z;
+      if (botTarget) {
+        const dx = botTarget.mesh.position.x - bPos.x;
+        const dz = botTarget.mesh.position.z - bPos.z;
         const dist = Math.hypot(dx, dz);
         bot.char.root.rotation.y = Math.atan2(dx, dz);
-        const stopDist = bot.job === 'swordsman' ? 2.8 : bot.job === 'archer' ? 11.5 : 8.5;
+        const stopDist =
+          bot.job === 'swordsman' || bot.job === 'monk' || bot.job === 'assassin'
+            ? 2.8
+            : bot.job === 'archer'
+              ? 11.5
+              : 8.5;
         if (dist > stopDist) {
-          this.moveWithCollision(bPos, (dx / dist) * 6.5 * dt, (dz / dist) * 6.5 * dt, mapDef.bounds);
+          this.moveWithCollision(bPos, (dx / dist) * 6.8 * dt, (dz / dist) * 6.8 * dt, mapDef.bounds);
           moving = true;
-        } else if (bot.attackCd <= 0) {
-          bot.attackCd = bot.job === 'archer' ? 0.62 + Math.random() * 0.25 : 1.05 + Math.random() * 0.4;
+        } else if (bot.skillCd <= 0) {
+          bot.skillCd = 4.8 + Math.random() * 1.5;
           swinging = true;
-          const botDmg = 220 + Math.round(Math.random() * 240);
+          const skDmg = Math.round(botPowerBase * 1.65);
           if (bot.job === 'swordsman') {
-            this.vfx.spawnSlashArc(bPos, bot.char.root.rotation.y, true, '#fde047', 0.5);
+            this.vfx.spawnWeaponTrailRing(bPos, bot.char.root.rotation.y, '#38bdf8', 2.6, 0.5);
+          } else if (bot.job === 'monk') {
+            this.vfx.spawnAsuraImpact(botTarget.mesh.position, '#fb923c', 0.5);
+          } else if (bot.job === 'assassin') {
+            this.vfx.spawnPoisonNova(botTarget.mesh.position, 2.8, '#c084fc');
           } else if (bot.job === 'archer') {
-            this.vfx.spawnArrowProjectile(bPos, activeMvp.mesh.position, false, 0.5, '#4ade80');
+            this.vfx.spawnArrowShower(botTarget.mesh.position, 3.2, 0.5, '#34d399');
           } else if (bot.job === 'mage') {
-            this.vfx.spawnMageFireball(bPos, activeMvp.mesh.position, false, 0.5);
+            this.vfx.spawnLightningStorm(botTarget.mesh.position, 3.5, '#a3e635', 0.5);
           } else {
-            this.vfx.spawnHolyLight(activeMvp.mesh.position, 0.5);
+            this.vfx.spawnHolyLight(botTarget.mesh.position, 0.5);
           }
-          this.damageMonster(activeMvp, botDmg, false, bot.name);
+          this.damageMonster(botTarget, skDmg, true, bot.name);
+        } else if (bot.attackCd <= 0) {
+          bot.attackCd = bot.job === 'archer' || bot.job === 'assassin' ? 0.58 + Math.random() * 0.25 : 0.95 + Math.random() * 0.35;
+          swinging = true;
+          const botDmg = Math.round(botPowerBase * (0.85 + Math.random() * 0.3));
+          if (bot.job === 'swordsman' || bot.job === 'monk' || bot.job === 'assassin') {
+            this.vfx.spawnSlashArc(
+              bPos,
+              bot.char.root.rotation.y,
+              true,
+              bot.job === 'monk' ? '#fb923c' : bot.job === 'assassin' ? '#c084fc' : '#fde047',
+              0.5
+            );
+          } else if (bot.job === 'archer') {
+            this.vfx.spawnArrowProjectile(bPos, botTarget.mesh.position, false, 0.5, '#4ade80');
+          } else if (bot.job === 'mage') {
+            this.vfx.spawnMageFireball(bPos, botTarget.mesh.position, false, 0.5);
+          } else {
+            this.vfx.spawnHolyLight(botTarget.mesh.position, 0.5);
+          }
+          this.damageMonster(botTarget, botDmg, false, bot.name);
         }
       } else {
         const dx = bot.targetX - bPos.x;
@@ -3714,7 +5032,7 @@ export class GameEngine {
             bot.waitTimer = 1.5 + Math.random() * 3;
           }
         } else {
-          this.moveWithCollision(bPos, (dx / dist) * 4.2 * dt, (dz / dist) * 4.2 * dt, mapDef.bounds);
+          this.moveWithCollision(bPos, (dx / dist) * 4.4 * dt, (dz / dist) * 4.4 * dt, mapDef.bounds);
           bot.char.root.rotation.y = Math.atan2(dx, dz);
           moving = true;
         }
@@ -3722,58 +5040,126 @@ export class GameEngine {
       this.animateCharacterLimbs(bot.char, moving, elapsed + idx, swinging, false, 0, 'none', 0, bot.job);
     });
 
-    // 9. 3-Player Party AI Companions (50% translucent VFX)
+    // 9. End-Game Party AI Companions (80-100% Player Power + Active Class 2 & Rebirth Tier 3 Skills!)
+    const playerPower = Math.max(derived.atk, derived.matk);
     this.aiAllies.forEach((ally, idx) => {
       if (ally.attackCd > 0) ally.attackCd -= dt;
       if (ally.skillCd > 0) ally.skillCd -= dt;
       const aPos = ally.char.root.position;
       let moving = false;
       let swinging = false;
+      let casting = false;
 
       if (ally.job === 'priest' && ally.skillCd <= 0 && this.saveState.hp < derived.maxHp * 0.8) {
-        ally.skillCd = 4.5;
-        const healAmt = 360 + this.saveState.baseLv * 45;
+        ally.skillCd = 4.2;
+        casting = true;
+        const healAmt = Math.round(derived.matk * 1.65 + 450 + this.saveState.baseLv * 55);
         this.saveState.hp = Math.min(derived.maxHp, this.saveState.hp + healAmt);
-        this.vfx.spawnHealPillar(this.playerPos, 0.5);
-        this.emitFloatingNumber(this.playerPos, healAmt, false, true, 'PARTY HEAL');
+        this.vfx.spawnHealPillar(this.playerPos, 0.55);
+        this.vfx.spawnBlessingAura(this.playerPos, 0.55);
+        this.emitFloatingNumber(this.playerPos, healAmt, false, true, 'HIGH HEAL');
+        this.aiAllies.forEach((other) => {
+          other.hp = Math.min(other.maxHp, other.hp + healAmt);
+        });
         soundEngine.playHeal();
       }
 
-      const nearestMob = this.findAttackTarget(18);
+      const nearestMob = this.findBotOrAllyTarget(aPos, isWoeMap ? 48 : 24);
       if (nearestMob && !mapDef.isTown) {
         const dx = nearestMob.mesh.position.x - aPos.x;
         const dz = nearestMob.mesh.position.z - aPos.z;
         const dist = Math.hypot(dx, dz);
         ally.char.root.rotation.y = Math.atan2(dx, dz);
-        const reach = ally.job === 'swordsman' ? 2.5 : ally.job === 'archer' ? 12.0 : 9.0;
+        const reach =
+          ally.job === 'swordsman' || ally.job === 'monk' || ally.job === 'assassin'
+            ? 2.6
+            : ally.job === 'archer'
+              ? 12.5
+              : 10.0;
         if (dist > reach) {
-          this.moveWithCollision(aPos, (dx / dist) * 6.8 * dt, (dz / dist) * 6.8 * dt, mapDef.bounds);
+          this.moveWithCollision(aPos, (dx / dist) * 7.2 * dt, (dz / dist) * 7.2 * dt, mapDef.bounds);
           moving = true;
-        } else if (ally.attackCd <= 0) {
-          ally.attackCd = ally.job === 'archer' ? 0.52 : ally.job === 'swordsman' ? 0.85 : 1.3;
-          swinging = true;
-          const rawAllyDmg =
-            ally.job === 'swordsman'
-              ? 620 + this.saveState.baseLv * 55
-              : ally.job === 'archer'
-                ? 520 + this.saveState.baseLv * 48
-                : 490 + this.saveState.baseLv * 44;
-          const allyDmg = nearestMob.isMvp ? Math.round(rawAllyDmg * 0.72) : rawAllyDmg;
+        } else if (ally.skillCd <= 0) {
+          ally.skillCd = ally.job === 'archer' || ally.job === 'assassin' ? 3.8 : 4.2;
+          casting = true;
+          const skillCenter = nearestMob.mesh.position.clone();
+          const aoeHits = this.monsters.filter(
+            (m) => !m.dead && m.mesh.position.distanceTo(skillCenter) <= 4.2
+          );
+          const skillRaw = Math.round(
+            playerPower * (0.95 + Math.random() * 0.1) * 2.15 * (1 + derived.critDamageBonus * 0.65)
+          );
+          let skillTag = 'SPIRAL PIERCE!';
           if (ally.job === 'swordsman') {
-            this.vfx.spawnSlashArc(aPos, ally.char.root.rotation.y, true, '#fde047', 0.5);
+            skillTag = 'SPIRAL PIERCE!';
+            this.vfx.spawnWeaponTrailRing(aPos, ally.char.root.rotation.y, '#fde047', 3.0, 0.55);
+            this.vfx.spawnAsuraImpact(skillCenter, '#fde047', 0.55);
+          } else if (ally.job === 'monk') {
+            skillTag = 'ASURA FIST!';
+            this.vfx.spawnAsuraImpact(skillCenter, '#fb923c', 0.6);
+          } else if (ally.job === 'assassin') {
+            skillTag = 'CROSS IMPACT!';
+            this.vfx.spawnPoisonNova(skillCenter, 3.6, '#c084fc');
           } else if (ally.job === 'archer') {
-            this.vfx.spawnArrowProjectile(aPos, nearestMob.mesh.position, Math.random() < 0.35, 0.5, '#4ade80');
+            skillTag = 'SHARP SHOOT!';
+            this.vfx.spawnArrowShower(skillCenter, 3.8, 0.55, '#4ade80');
+            this.vfx.spawnArrowProjectile(aPos, skillCenter, true, 0.55, '#fef08a');
           } else if (ally.job === 'mage') {
-            this.vfx.spawnMageFireball(aPos, nearestMob.mesh.position, false, 0.5);
+            skillTag = 'LORD VERMILION!';
+            this.vfx.spawnLightningStorm(skillCenter, 4.4, '#a3e635', 0.55);
           } else {
-            this.vfx.spawnHolyLight(nearestMob.mesh.position, 0.5);
+            skillTag = 'MAGNUS EXORCISM!';
+            this.vfx.spawnLightningStorm(skillCenter, 4.0, '#fde047', 0.55);
+            this.vfx.spawnHolyLight(skillCenter, 0.55);
+          }
+          (aoeHits.length > 0 ? aoeHits.slice(0, 5) : [nearestMob]).forEach((victim, vIdx) => {
+            this.damageMonster(
+              victim,
+              skillRaw,
+              true,
+              ally.name,
+              vIdx === 0 ? skillTag : undefined,
+              ally.job === 'mage' || ally.job === 'priest'
+            );
+          });
+        } else if (ally.attackCd <= 0) {
+          ally.attackCd =
+            ally.job === 'archer' || ally.job === 'assassin'
+              ? 0.48
+              : ally.job === 'swordsman' || ally.job === 'monk'
+                ? 0.72
+                : 1.15;
+          swinging = true;
+          const isCrit =
+            ally.job === 'swordsman' ||
+            ally.job === 'assassin' ||
+            Math.random() * 100 < Math.max(25, derived.critRate);
+          const baseAllyHit = playerPower * (0.82 + Math.random() * 0.16);
+          const allyDmg = Math.round(
+            isCrit ? baseAllyHit * 1.75 * (1 + derived.critDamageBonus * 0.8) : baseAllyHit
+          );
+          if (ally.job === 'swordsman' || ally.job === 'monk' || ally.job === 'assassin') {
+            this.vfx.spawnSlashArc(
+              aPos,
+              ally.char.root.rotation.y,
+              isCrit,
+              ally.job === 'monk' ? '#fb923c' : ally.job === 'assassin' ? '#c084fc' : '#fde047',
+              0.55
+            );
+          } else if (ally.job === 'archer') {
+            this.vfx.spawnArrowProjectile(aPos, nearestMob.mesh.position, isCrit, 0.55, '#4ade80');
+          } else if (ally.job === 'mage') {
+            this.vfx.spawnMageFireball(aPos, nearestMob.mesh.position, false, 0.55);
+          } else {
+            this.vfx.spawnHolyLight(nearestMob.mesh.position, 0.55);
           }
           this.damageMonster(
             nearestMob,
             allyDmg,
-            ally.job === 'swordsman',
+            isCrit,
             ally.name,
-            ally.job === 'swordsman' ? 'ALLY CRIT!' : undefined
+            isCrit ? 'ALLY CRIT!' : undefined,
+            ally.job === 'mage' || ally.job === 'priest'
           );
         }
       } else {
@@ -3783,12 +5169,12 @@ export class GameEngine {
         const dz = fz - aPos.z;
         const dist = Math.hypot(dx, dz);
         if (dist > 0.7) {
-          this.moveWithCollision(aPos, (dx / dist) * 6.6 * dt, (dz / dist) * 6.6 * dt, mapDef.bounds);
+          this.moveWithCollision(aPos, (dx / dist) * 6.8 * dt, (dz / dist) * 6.8 * dt, mapDef.bounds);
           ally.char.root.rotation.y = Math.atan2(dx, dz);
           moving = true;
         }
       }
-      this.animateCharacterLimbs(ally.char, moving, elapsed + idx * 1.3, swinging, false, 0, 'none', 0, ally.job);
+      this.animateCharacterLimbs(ally.char, moving, elapsed + idx * 1.3, swinging, casting, 0, 'none', 0, ally.job);
     });
 
     // 10. P2P Remote Peers Interpolation
@@ -3973,8 +5359,9 @@ export class GameEngine {
         type: m.isMvp ? 'mvp' : 'monster',
       });
       const dist = m.mesh.position.distanceTo(this.playerPos);
-      if (dist < 22 || m.isMvp) {
-        const sc = toScreen(m.mesh.position.x, m.isMvp ? 3.8 : 2.1, m.mesh.position.z);
+      if (dist < 24 || m.isMvp) {
+        const barH = (m.mesh.userData.headHeight as number | undefined) ?? (m.isMvp ? 3.8 : 2.1);
+        const sc = toScreen(m.mesh.position.x, barH, m.mesh.position.z);
         if (sc) {
           monsterBars.push({
             uid: m.uid,
@@ -4087,6 +5474,24 @@ export class GameEngine {
         }
       : null;
 
+    const empMob = this.saveState.mapId === 'guild_war'
+      ? this.monsters.find((m) => m.templateId === 'emperium')
+      : undefined;
+    const guildWarHud =
+      this.saveState.mapId === 'guild_war'
+        ? {
+            active: this.woeActive,
+            timeRemainingSec: Math.ceil(this.woeTimerSec),
+            gatesRemaining: this.monsters.filter((m) => m.templateId === 'woe_barricade' && !m.dead).length,
+            totalGates: 5,
+            emperiumHp: empMob ? empMob.hp : 0,
+            emperiumMaxHp: empMob ? empMob.maxHp : 420000,
+            defendersAlive: this.monsters.filter((m) => m.isWoeDefender && !m.dead).length,
+            defendersDefeated: this.woeDefendersDefeated,
+            castleConquered: this.woeCastleConquered,
+          }
+        : null;
+
     this.callbacks.onHudSync({
       hp: Math.round(this.saveState.hp),
       maxHp: derived.maxHp,
@@ -4116,7 +5521,27 @@ export class GameEngine {
           }
         : null,
       skillCooldowns: { ...this.skillCooldowns },
-      blessingTimer: this.blessingTimer,
+      blessingTimer: Math.max(this.blessingTimer, this.activeBuffTimers.blessing ?? 0),
+      activeBuffs: (Object.keys(this.activeBuffTimers) as SkillBuffType[])
+        .filter((b) => this.activeBuffTimers[b] > 0)
+        .map((b) => {
+          const sk = SKILLS_BY_JOB[this.saveState.customization.job].find((s) => s.buffType === b);
+          return {
+            id: b,
+            label: sk ? sk.name : b.toUpperCase(),
+            remainingSec: this.activeBuffTimers[b],
+            color: sk?.color || '#fbbf24',
+          };
+        }),
+      debuffs: (Object.keys(this.playerDebuffs) as DebuffType[])
+        .filter((d) => this.playerDebuffs[d] > 0)
+        .map((d) => ({
+          id: d,
+          label: DEBUFF_META[d].label,
+          desc: DEBUFF_META[d].desc,
+          color: DEBUFF_META[d].color,
+          remainingSec: this.playerDebuffs[d],
+        })),
       timeOfDayLabel: timeLabel,
       instanceWave: this.instanceWave,
       instanceMaxWaves: this.instanceMaxWaves,
@@ -4134,6 +5559,7 @@ export class GameEngine {
       dodgeCooldown: this.dodgeCooldown,
       bossAlert,
       mvpBossHud,
+      guildWar: guildWarHud,
     });
   }
 
@@ -4229,6 +5655,21 @@ export class GameEngine {
   private handlePlayerDefeat(derived: ReturnType<typeof computeDerivedStats>): void {
     this.saveState.hp = derived.maxHp;
     this.saveState.sp = derived.maxSp;
+    this.cleanseDebuffs(true);
+    if (this.saveState.mapId === 'guild_war' && this.woeActive) {
+      this.playerPos.set(0, 0, 27);
+      this.playerChar.root.position.copy(this.playerPos);
+      this.moveTarget = null;
+      this.targetMonsterUid = null;
+      this.dodgeIFrameTimer = 2.0;
+      this.vfx.spawnHealPillar(this.playerPos);
+      this.callbacks.onChat({
+        sender: 'War of Emperium',
+        text: '💫 คุณถูกฝ่ายป้องกันตีถอยกลับไปตั้งหลักหน้าประตูเมืองปราสาท! (HP ฟื้นเต็ม 100% ลุยต่อได้เลย!)',
+        type: 'system',
+      });
+      return;
+    }
     this.callbacks.onChat({
       sender: 'System',
       text: 'คุณหมดสติในการต่อสู้! เทพธิดา Valkyrie พากลับมาฟื้นฟูที่เมือง Prontera',

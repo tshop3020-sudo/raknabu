@@ -1,4 +1,4 @@
-export type JobClass = 'swordsman' | 'archer' | 'mage' | 'priest';
+export type JobClass = 'swordsman' | 'archer' | 'mage' | 'priest' | 'monk' | 'assassin';
 
 export type JobTier = 1 | 2 | 3;
 
@@ -38,10 +38,14 @@ export type MapId =
   | 'prontera_field'
   | 'payon_forest'
   | 'underground_dungeon'
+  | 'glast_heim'
+  | 'bio_lab'
+  | 'dimensional_rift'
   | 'instance_poring'
   | 'instance_payon'
   | 'instance_abyss'
-  | 'endless_tower';
+  | 'endless_tower'
+  | 'guild_war';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
@@ -76,6 +80,7 @@ export interface DerivedStats {
   atk: number;
   matk: number;
   def: number;
+  dmgReducePct: number;
   critRate: number;
   critFloor: number;
   critDamageBonus: number;
@@ -87,6 +92,32 @@ export interface DerivedStats {
   cooldownReduction: number;
   spOnHit: number;
 }
+
+export type DebuffType = 'curse' | 'armor_break' | 'bleed' | 'slow' | 'silence';
+
+export interface ActiveDebuffInfo {
+  id: DebuffType;
+  label: string;
+  desc: string;
+  color: string;
+  remainingSec: number;
+}
+
+export interface ActiveBuffInfo {
+  id: string;
+  label: string;
+  color: string;
+  remainingSec: number;
+}
+
+export type SkillBuffType =
+  | 'blessing'
+  | 'endure'
+  | 'true_sight'
+  | 'energy_coat'
+  | 'kyrie'
+  | 'steel_body'
+  | 'edp';
 
 export interface SkillDef {
   id: string;
@@ -103,12 +134,14 @@ export interface SkillDef {
   hits: number;
   isHeal?: boolean;
   isBuff?: boolean;
+  isCleanse?: boolean;
+  buffType?: SkillBuffType;
   description: string;
   color: string;
-  hotkey: number; // 1..5 (4 = Q, 5 = E)
+  hotkey: number; // 1..7 (4 = Q, 5 = E, 6 = R, 7 = F)
 }
 
-export type ItemCategory = 'consumable' | 'weapon' | 'headgear' | 'wing' | 'card' | 'material';
+export type ItemCategory = 'consumable' | 'weapon' | 'armor' | 'headgear' | 'wing' | 'card' | 'material';
 
 export interface EnchantOption {
   id: string;
@@ -134,6 +167,8 @@ export interface GameItem {
   refine?: number;
   atkBonus?: number;
   matkBonus?: number;
+  defBonus?: number;
+  dmgReducePct?: number;
   hpBonus?: number;
   spBonus?: number;
   critBonus?: number;
@@ -266,6 +301,16 @@ export interface MvpResultSummary {
   playerRewardText: string | null;
 }
 
+export interface GuildWarSummary {
+  won: boolean;
+  timeUsedSec: number;
+  defendersDefeated: number;
+  coinsEarned: number;
+  zenyEarned: number;
+  bonusItems: { itemId: string; thaiName: string; rarity: 'common' | 'uncommon' | 'rare' | 'mvp' }[];
+  firstCapture: boolean;
+}
+
 export interface GameSettings {
   quality: GraphicsQuality;
   timeMode: TimeOfDayMode;
@@ -302,6 +347,7 @@ export interface SaveState {
   mapId: MapId;
   inventory: GameItem[];
   equippedWeaponId: string | null;
+  equippedArmorId?: string | null;
   equippedHeadgearId: HeadgearId;
   equippedWingId: WingId;
   equippedCardIds: string[]; // legacy mirror / quick overview
@@ -316,6 +362,9 @@ export interface SaveState {
   towerFloor: number;
   bestTowerFloor: number;
   gachaTickets: number;
+  guildWarCoins: number;
+  guildWarWins: number;
+  isCastleLord: boolean;
   dailyQuests: DailyQuestState;
   handbook: HandbookState;
   quests: Record<string, QuestProgress>;

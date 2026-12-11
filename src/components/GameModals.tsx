@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
   BookOpen,
+  Castle,
   Check,
   Crown,
+  Flame,
   Hammer,
   Heart,
   Layers,
@@ -20,12 +22,20 @@ import {
 } from 'lucide-react';
 import {
   computeDerivedStats,
+  DEBUFF_META,
+  ELEMENT_COUNTER,
+  ELEMENT_INFO,
+  ELEMENT_ORDER,
+  getElementMultiplier,
   getJobDisplayTitle,
+  getRefineConfig,
+  getSkillKeyLabel,
   HAIR_COLORS,
   HEADGEARS,
   ITEM_CATALOG,
   JOB_INFO,
   MAPS,
+  MONSTERS,
   NPCS,
   OUTFIT_COLORS,
   QUESTS,
@@ -35,11 +45,14 @@ import {
 } from '../game/data';
 import {
   CoreStats,
+  ElementType,
   GameItem,
   GameSettings,
+  GuildWarSummary,
   HairStyle,
   HeadgearId,
   ItemCategory,
+  JobClass,
   MapId,
   MountId,
   MvpResultSummary,
@@ -69,8 +82,13 @@ interface GameModalsProps {
   onSellItem: (itemId: string) => void;
   onSellAllJunk: () => void;
   onBuyItem: (itemId: string) => void;
-  onRefineWeapon: () => void;
-  onEnchantItem: (slot: 'weapon' | 'headgear') => void;
+  onRefineItem: (slot: 'weapon' | 'armor') => {
+    outcome: 'success' | 'fail';
+    oldRefine: number;
+    newRefine: number;
+    itemName: string;
+  } | null;
+  onEnchantItem: (slot: 'weapon' | 'armor' | 'headgear') => void;
   onSocketCard: (slotType: 'weapon' | 'armor', cardId: string) => void;
   onUnsocketCard: (slotType: 'weapon' | 'armor', index: number) => void;
   onAddStat: (key: keyof CoreStats, amount?: number | 'max') => void;
@@ -97,6 +115,12 @@ interface GameModalsProps {
   onClaimDailyQuest: (dqId: string) => void;
   onPullGacha: (useTicket: boolean) => void;
   lastGachaReward: { item: Omit<GameItem, 'quantity'>; label: string } | null;
+  guildWarResult?: GuildWarSummary | null;
+  onEnterGuildWar?: () => void;
+  onBuyGuildWarItem?: (shopId: string) => void;
+  onExitGuildWarToTown?: () => void;
+  onSwitchJob?: (job: JobClass) => void;
+  onSelectElement?: (el: ElementType) => void;
 }
 
 export const GameModals: React.FC<GameModalsProps> = ({
@@ -115,7 +139,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
   onSellItem,
   onSellAllJunk,
   onBuyItem,
-  onRefineWeapon,
+  onRefineItem,
   onEnchantItem,
   onSocketCard,
   onUnsocketCard,
@@ -143,11 +167,24 @@ export const GameModals: React.FC<GameModalsProps> = ({
   onClaimDailyQuest,
   onPullGacha,
   lastGachaReward,
+  guildWarResult,
+  onEnterGuildWar,
+  onBuyGuildWarItem,
+  onExitGuildWarToTown,
+  onSwitchJob,
+  onSelectElement,
 }) => {
   const [invFilter, setInvFilter] = useState<'all' | ItemCategory>('all');
   const [statStep, setStatStep] = useState<number | 'max'>(1);
   const [roomInput, setRoomInput] = useState(roomCode || '');
   const [confirmReset, setConfirmReset] = useState(false);
+  const [refineFeedback, setRefineFeedback] = useState<{
+    outcome: 'success' | 'fail';
+    oldRefine: number;
+    newRefine: number;
+    itemName: string;
+    key: number;
+  } | null>(null);
 
   if (!modal) return null;
 
@@ -157,7 +194,9 @@ export const GameModals: React.FC<GameModalsProps> = ({
     modal === 'pets_mounts' ||
     modal === 'daily_gacha' ||
     modal === 'leveling_guide' ||
-    modal === 'handbook'
+    modal === 'handbook' ||
+    modal === 'guild_war' ||
+    modal === 'guild_war_result'
   ) {
     return (
       <FeatureModals
@@ -177,7 +216,180 @@ export const GameModals: React.FC<GameModalsProps> = ({
         onClaimDailyQuest={onClaimDailyQuest}
         onPullGacha={onPullGacha}
         lastGachaReward={lastGachaReward}
+        guildWarResult={guildWarResult}
+        onEnterGuildWar={onEnterGuildWar}
+        onBuyGuildWarItem={onBuyGuildWarItem}
+        onExitGuildWarToTown={onExitGuildWarToTown}
+        onSwitchJob={onSwitchJob}
       />
+    );
+  }
+
+  if (modal === 'element_table') {
+    const activeEl: ElementType = saveState.activeArrowElement ?? 'neutral';
+    const curMap = MAPS[saveState.mapId];
+    const curBoss = curMap?.mvpBossId ? MONSTERS[curMap.mvpBossId] : null;
+    const recCounterEl = curBoss ? ELEMENT_COUNTER[curBoss.element] : null;
+    const combatMaps = Object.values(MAPS).filter((m) => m.mvpBossId && MONSTERS[m.mvpBossId]);
+
+    return (
+      <ModalShell
+        onClose={onClose}
+        title="ตารางธาตุแพ้-ชนะ & ระบบเคลือบธาตุ (Elemental Chart)"
+        icon={<Flame className="w-5 h-5" />}
+        maxWidth="max-w-4xl"
+      >
+        <div className="flex flex-col gap-4">
+          {/* Active Element + Current Map Boss Recommendation */}
+          <div className="bg-slate-900/90 border border-amber-400/40 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold text-amber-300">
+                หลักการชนะทางธาตุ (+150% ดาเมจ = แรงขึ้น 2.5 เท่า!)
+              </div>
+              <div className="text-xs text-slate-200 mt-1">
+                <span className="text-orange-300 font-bold">ไฟ</span> ชนะ{' '}
+                <span className="text-amber-500 font-bold">ดิน</span> &gt;{' '}
+                <span className="text-emerald-300 font-bold">ลม</span> &gt;{' '}
+                <span className="text-sky-300 font-bold">น้ำ</span> &gt;{' '}
+                <span className="text-orange-300 font-bold">ไฟ</span> · และ{' '}
+                <span className="text-yellow-200 font-bold">แสง</span> ↔{' '}
+                <span className="text-purple-300 font-bold">มืด</span> (ธาตุเดียวกันตีลดเหลือ 0.8x)
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                * ทุกอาชีพสามารถเลือกเคลือบธาตุใช้งานจริงกับโจมตีปกติและสกิลอาวุธได้ทันทีที่แถบด้านล่างหรือที่นี่
+              </div>
+            </div>
+            {curBoss && recCounterEl && (
+              <div className="p-3 rounded-xl bg-slate-950/85 border border-emerald-400/50 flex flex-col gap-1.5 shrink-0">
+                <div className="text-[11px] text-slate-300">
+                  บอสแมพนี้: <strong className="text-amber-300">{curBoss.name}</strong> ({ELEMENT_INFO[curBoss.element].thaiName})
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectElement?.(recCounterEl)}
+                  className="ro-btn-gold px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer"
+                >
+                  ⚡ เคลือบธาตุ{ELEMENT_INFO[recCounterEl].thaiName} (ชนะทาง +150%) ทันที
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* 7-Element Quick Selector */}
+          <div className="bg-slate-900/80 border border-slate-700/80 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-200">
+              ธาตุที่เคลือบอยู่ตอนนี้:{' '}
+              <span style={{ color: ELEMENT_INFO[activeEl].color }}>
+                {ELEMENT_INFO[activeEl].thaiName} ({ELEMENT_INFO[activeEl].name})
+              </span>
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {ELEMENT_ORDER.map((el) => {
+                const info = ELEMENT_INFO[el];
+                const isSelected = activeEl === el;
+                return (
+                  <button
+                    key={el}
+                    type="button"
+                    onClick={() => onSelectElement?.(el)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
+                      isSelected ? 'border-white scale-105' : 'border-transparent opacity-75 hover:opacity-100'
+                    }`}
+                    style={{ color: info.color, backgroundColor: info.bg }}
+                  >
+                    {info.thaiName}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 7x7 Elemental Multiplier Table */}
+          <div className="overflow-x-auto rounded-xl border border-slate-700 bg-slate-950/80">
+            <table className="w-full text-center text-[11px] font-mono-num border-collapse">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-900/90">
+                  <th className="p-2 text-left text-slate-300 font-sans">โจมตี \ เป้าหมาย</th>
+                  {ELEMENT_ORDER.map((defEl) => (
+                    <th key={defEl} className="p-2 font-sans" style={{ color: ELEMENT_INFO[defEl].color }}>
+                      {ELEMENT_INFO[defEl].shortLabel}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {ELEMENT_ORDER.map((atkEl) => (
+                  <tr key={atkEl} className="border-b border-slate-800/60 last:border-none">
+                    <td
+                      className="p-2 text-left font-bold font-sans bg-slate-900/50"
+                      style={{ color: ELEMENT_INFO[atkEl].color }}
+                    >
+                      {ELEMENT_INFO[atkEl].thaiName}
+                    </td>
+                    {ELEMENT_ORDER.map((defEl) => {
+                      const { mult, isAdvantage } = getElementMultiplier(atkEl, defEl);
+                      return (
+                        <td
+                          key={defEl}
+                          className={`p-2 ${
+                            isAdvantage
+                              ? 'bg-emerald-500/20 text-emerald-300 font-extrabold'
+                              : mult < 1
+                                ? 'bg-rose-500/15 text-rose-300'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {isAdvantage ? '2.5x (+150%)' : `${mult.toFixed(1)}x`}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Boss Weakness Directory */}
+          <div className="bg-slate-900/80 border border-slate-700/80 rounded-xl p-3.5 flex flex-col gap-2">
+            <div className="text-xs font-bold text-amber-300">
+              ทำเนียบธาตุบอส MVP ทุกแมพ (คลิกสลับธาตุชนะทางได้เลย)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {combatMaps.map((m) => {
+                const boss = m.mvpBossId ? MONSTERS[m.mvpBossId] : null;
+                if (!boss) return null;
+                const bossEl = ELEMENT_INFO[boss.element];
+                const counterEl = ELEMENT_COUNTER[boss.element];
+                const counterInfo = ELEMENT_INFO[counterEl];
+                return (
+                  <div
+                    key={m.id}
+                    className="p-2.5 rounded-lg bg-slate-950/75 border border-slate-800 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-white truncate">{boss.name}</div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {m.thaiName} · ธาตุบอส:{' '}
+                        <span style={{ color: bossEl.color }}>{bossEl.thaiName}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onSelectElement?.(counterEl)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border shrink-0 cursor-pointer ${
+                        activeEl === counterEl ? 'border-white' : 'border-slate-600'
+                      }`}
+                      style={{ color: counterInfo.color, backgroundColor: counterInfo.bg }}
+                    >
+                      {counterEl === 'neutral' ? 'กลาง (1.0x)' : `ใช้${counterInfo.shortLabel} (+150%)`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </ModalShell>
     );
   }
 
@@ -196,6 +408,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
     {
       jobTier: saveState.jobTier ?? 1,
       rebirthCount: saveState.rebirthCount ?? 0,
+      equippedArmorId: saveState.equippedArmorId ?? null,
       equippedWingId: saveState.equippedWingId ?? 'none',
       equippedPetId: saveState.equippedPetId ?? 'none',
       isMounted: saveState.isMounted,
@@ -203,10 +416,14 @@ export const GameModals: React.FC<GameModalsProps> = ({
       weaponCardSlots: weaponSlots,
       armorCardSlots: armorSlots,
       handbook: saveState.handbook,
+      isCastleLord: saveState.isCastleLord,
     }
   );
 
   const equippedWeapon = saveState.inventory.find((i) => i.id === saveState.equippedWeaponId);
+  const equippedArmor =
+    saveState.inventory.find((i) => i.id === saveState.equippedArmorId) ??
+    saveState.inventory.find((i) => i.category === 'armor');
   const equippedHeadgearItem = saveState.inventory.find(
     (i) => i.headgearId && i.headgearId === saveState.equippedHeadgearId
   );
@@ -350,10 +567,13 @@ export const GameModals: React.FC<GameModalsProps> = ({
       'prontera_field',
       'payon_forest',
       'underground_dungeon',
+      'glast_heim',
+      'bio_lab',
+      'dimensional_rift',
       'endless_tower',
     ];
     return (
-      <ModalShell onClose={onClose} title="แผนที่โลก Rune-Midgarts (World Map)" icon={<MapPin className="w-5 h-5" />}>
+      <ModalShell onClose={onClose} title="แผนที่โลก Rune-Midgarts (World Map)" icon={<MapPin className="w-5 h-5" />} maxWidth="max-w-4xl">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           {worldMaps.map((mId) => {
             const m = MAPS[mId];
@@ -375,7 +595,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
                   <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">{m.description}</p>
                   {m.mvpBossId && (
                     <p className="text-xs text-rose-300 mt-2">
-                      บอส MVP: {m.mvpBossId.replace('_', ' ').toUpperCase()}
+                      บอส MVP: {m.mvpBossId.replace(/_/g, ' ').toUpperCase()}
                     </p>
                   )}
                 </div>
@@ -398,6 +618,42 @@ export const GameModals: React.FC<GameModalsProps> = ({
               </div>
             );
           })}
+
+          {/* War of Emperium Quick Access Card */}
+          <div
+            className={`p-4 rounded-xl border flex flex-col justify-between gap-3 ${
+              saveState.mapId === 'guild_war'
+                ? 'bg-rose-500/20 border-rose-400'
+                : 'bg-gradient-to-br from-rose-950/60 to-slate-900 border-rose-500/50'
+            }`}
+          >
+            <div>
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-amber-300 text-sm flex items-center gap-1.5">
+                  <Castle className="w-4 h-4 text-rose-400" />
+                  {MAPS.guild_war.thaiName}
+                </h3>
+                <span className="text-xs font-mono-num text-rose-300">{MAPS.guild_war.levelRange}</span>
+              </div>
+              <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
+                {MAPS.guild_war.description}
+              </p>
+              <p className="text-xs text-amber-200 mt-2">
+                รางวัล: ฉายา 👑 เจ้าปราสาท + หีบสมบัติกิลด์วอร์
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEnterGuildWar?.();
+                onClose();
+              }}
+              className="py-2 px-4 rounded-lg text-xs font-extrabold bg-gradient-to-r from-rose-600 to-amber-500 hover:brightness-110 text-white cursor-pointer"
+            >
+              ⚔️ บุกปราสาทชิงหินกิลด์ทันที
+            </button>
+          </div>
         </div>
       </ModalShell>
     );
@@ -417,6 +673,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
                 ['all', 'ทั้งหมด'],
                 ['consumable', 'ยาฟื้นฟู'],
                 ['weapon', 'อาวุธ'],
+                ['armor', 'ชุดเกราะ'],
                 ['headgear', 'หมวกแฟชั่น'],
                 ['wing', 'ปีกแฟชั่น'],
                 ['card', 'การ์ดสะสม'],
@@ -501,6 +758,8 @@ export const GameModals: React.FC<GameModalsProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {filtered.map((item) => {
             const isEquippedWeapon = saveState.equippedWeaponId === item.id;
+            const isEquippedArmor =
+              item.category === 'armor' && saveState.equippedArmorId === item.id;
             const isEquippedHg = Boolean(
               item.headgearId && saveState.equippedHeadgearId === item.headgearId
             );
@@ -510,7 +769,12 @@ export const GameModals: React.FC<GameModalsProps> = ({
             const isEquippedCard =
               item.category === 'card' &&
               (weaponSlots.includes(item.id) || armorSlots.includes(item.id));
-            const isEquipped = isEquippedWeapon || isEquippedHg || isEquippedWing || isEquippedCard;
+            const isEquipped =
+              isEquippedWeapon ||
+              isEquippedArmor ||
+              isEquippedHg ||
+              isEquippedWing ||
+              isEquippedCard;
             const rarityBorder =
               item.rarity === 'mvp'
                 ? 'border-amber-400/80'
@@ -553,18 +817,18 @@ export const GameModals: React.FC<GameModalsProps> = ({
                         กดใช้
                       </button>
                     )}
-                    {item.category === 'weapon' && (
+                    {(item.category === 'weapon' || item.category === 'armor') && (
                       <button
                         type="button"
                         onClick={() => onEquipItem(item)}
-                        disabled={isEquippedWeapon}
+                        disabled={isEquippedWeapon || isEquippedArmor}
                         className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                          isEquippedWeapon
+                          isEquippedWeapon || isEquippedArmor
                             ? 'bg-slate-700 text-amber-300 cursor-default'
                             : 'bg-sky-600 hover:bg-sky-500 text-white'
                         }`}
                       >
-                        {isEquippedWeapon ? 'สวมใส่อยู่' : 'สวมใส่'}
+                        {isEquippedWeapon || isEquippedArmor ? 'สวมใส่อยู่' : 'สวมใส่'}
                       </button>
                     )}
                     {(item.category === 'headgear' ||
@@ -733,8 +997,32 @@ export const GameModals: React.FC<GameModalsProps> = ({
                   <span className="text-emerald-300 font-bold">{derived.attackSpeed.toFixed(2)} / s</span>
                 </div>
                 <div className="flex justify-between bg-slate-950/60 px-3 py-2 rounded">
-                  <span className="text-slate-400">การ์ดที่ใส่</span>
-                  <span className="text-amber-300 font-bold">{totalCards} / 4 ช่อง</span>
+                  <span className="text-slate-400">ลดดาเมจเกราะ</span>
+                  <span className="text-sky-300 font-bold">
+                    -{(derived.dmgReducePct * 100).toFixed(0)}% DMG
+                  </span>
+                </div>
+                <div className="col-span-2 flex flex-col gap-1 bg-slate-950/60 px-3 py-2 rounded text-[11px]">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">อาวุธที่ใส่</span>
+                    <span className="text-amber-300 font-bold truncate max-w-[200px]">
+                      {equippedWeapon
+                        ? `${equippedWeapon.refine ? `+${equippedWeapon.refine} ` : ''}${equippedWeapon.thaiName}`
+                        : 'ไม่ได้ใส่อาวุธ (ตีเบา!)'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">ชุดเกราะที่ใส่</span>
+                    <span className="text-sky-300 font-bold truncate max-w-[200px]">
+                      {equippedArmor
+                        ? `${equippedArmor.refine ? `+${equippedArmor.refine} ` : ''}${equippedArmor.thaiName}`
+                        : 'ไม่ได้ใส่เกราะ'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">การ์ดที่ใส่</span>
+                    <span className="text-emerald-300 font-bold">{totalCards} / 4 ช่อง</span>
+                  </div>
                 </div>
                 <div className="col-span-2 flex justify-between bg-emerald-500/10 border border-emerald-400/30 px-3 py-2 rounded">
                   <span className="text-emerald-300">ดูดเลือด (ATK Lifesteal)</span>
@@ -777,7 +1065,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
 
             <div className="bg-slate-900/80 border border-slate-700/70 rounded-xl p-4 flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-sm text-amber-300">สกิลอาชีพ (1, 2, 3, Q, E)</span>
+                <span className="font-bold text-sm text-amber-300">สกิลอาชีพ (1, 2, 3, Q, E, R, F)</span>
                 <button
                   type="button"
                   onClick={onOpenSkills}
@@ -790,7 +1078,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
               {skills.map((sk) => {
                 const lv = saveState.skillLevels?.[sk.id] ?? 1;
                 const locked = (sk.requiredTier ?? 1) > jobTier;
-                const keyLabel = sk.hotkey === 4 ? 'Q' : sk.hotkey === 5 ? 'E' : String(sk.hotkey);
+                const keyLabel = getSkillKeyLabel(sk.hotkey);
                 return (
                   <div key={sk.id} className={`bg-slate-950/60 rounded-lg p-2.5 ${locked ? 'opacity-55' : ''}`}>
                     <div className="flex justify-between text-xs font-bold">
@@ -851,7 +1139,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
               const isMax = curLv >= 10;
               const curBonusPct = (curLv - 1) * 16;
               const nextBonusPct = curLv * 16;
-              const keyLabel = sk.hotkey === 4 ? 'Q' : sk.hotkey === 5 ? 'E' : String(sk.hotkey);
+              const keyLabel = getSkillKeyLabel(sk.hotkey);
               return (
                 <div
                   key={sk.id}
@@ -1217,16 +1505,27 @@ export const GameModals: React.FC<GameModalsProps> = ({
       ITEM_CATALOG.yggdrasil_berry,
       ITEM_CATALOG.oridecon,
       ITEM_CATALOG.elunium,
+      ITEM_CATALOG.cotton_shirt,
+      ITEM_CATALOG.chain_mail,
+      ITEM_CATALOG.plate_armor,
       ITEM_CATALOG.bastard_sword,
+      ITEM_CATALOG.executioner_blade,
       ITEM_CATALOG.hunter_bow,
+      ITEM_CATALOG.rudra_bow,
       ITEM_CATALOG.arc_wand,
+      ITEM_CATALOG.lich_bone_wand,
       ITEM_CATALOG.holy_rod,
+      ITEM_CATALOG.iron_knuckles,
+      ITEM_CATALOG.combo_claws,
+      ITEM_CATALOG.jur_katar,
+      ITEM_CATALOG.infiltrator_katar,
       ITEM_CATALOG.poring_hat_item,
       ITEM_CATALOG.crown_item,
-    ];
-    const curRef = equippedWeapon?.refine ?? 0;
-    const refineCost = 400 + curRef * 400;
-    const needsOridecon = curRef >= 10;
+    ].filter(Boolean);
+    const weaponRef = equippedWeapon?.refine ?? 0;
+    const armorRef = equippedArmor?.refine ?? 0;
+    const weaponCfg = getRefineConfig(weaponRef);
+    const armorCfg = getRefineConfig(armorRef);
     const oriQty = saveState.inventory.find((i) => i.id === 'oridecon')?.quantity ?? 0;
     const eluQty = saveState.inventory.find((i) => i.id === 'elunium')?.quantity ?? 0;
     const ownedCards = saveState.inventory.filter((i) => i.category === 'card' && i.quantity > 0);
@@ -1327,50 +1626,169 @@ export const GameModals: React.FC<GameModalsProps> = ({
 
           {npc.role === 'refiner' && (
             <div className="flex flex-col gap-4">
-              {/* +15 Refining */}
+              {/* +15 Weapon & Armor Refining with Success/Downgrade Risk */}
               <div className="bg-slate-900/80 border border-slate-700 rounded-xl p-4 flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-bold text-sm text-amber-300">
                     <Hammer className="w-4 h-4" />
-                    ตีบวกอาวุธ (+0 ถึง +15 พร้อมออร่าอาวุธ)
+                    ตีบวกอาวุธ & ชุดเกราะ (+0 ถึง +15)
                   </div>
                   <span className="font-mono-num text-xs text-sky-300">
                     Oridecon: {oriQty} · Elunium: {eluQty} · Zeny: {saveState.zeny.toLocaleString()}z
                   </span>
                 </div>
-                {equippedWeapon ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+
+                {refineFeedback && (
+                  <div
+                    key={refineFeedback.key}
+                    className={`px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center justify-between gap-2 ${
+                      refineFeedback.outcome === 'success'
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                        : 'bg-rose-500/20 border-rose-400 text-rose-200'
+                    }`}
+                  >
+                    <span>
+                      {refineFeedback.outcome === 'success'
+                        ? `🔨 ตีบวกสำเร็จ! ${refineFeedback.itemName} เลื่อนระดับเป็น +${refineFeedback.newRefine}!`
+                        : `💥 ตีบวกพลาด! ${refineFeedback.itemName} ถูกลดระดับจาก +${refineFeedback.oldRefine} เหลือ +${refineFeedback.newRefine}!`}
+                    </span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Weapon Refine Card */}
+                  <div className="p-3 rounded-xl bg-slate-950/75 border border-amber-400/35 flex flex-col justify-between gap-2.5">
                     <div>
-                      <div className="font-bold text-white text-sm">
-                        +{curRef} {equippedWeapon.thaiName}
-                      </div>
-                      <div className="text-xs text-slate-400 mt-1">
-                        +4 ออร่าส้ม · +7 ออร่าฟ้า · +10 ออร่าทอง · +15 ออร่าแดงเพลิง! (+11..+15 ใช้ 1 Oridecon)
-                      </div>
+                      <div className="text-[11px] font-bold text-amber-300 uppercase">ตีบวกอาวุธ (ใช้ Oridecon)</div>
+                      {equippedWeapon ? (
+                        <>
+                          <div className="font-bold text-white text-sm mt-0.5">
+                            +{weaponRef} {equippedWeapon.thaiName}
+                          </div>
+                          {weaponRef < 15 ? (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] font-mono-num">
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                                สำเร็จ {Math.round(weaponCfg.successRate * 100)}%
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded font-bold ${
+                                  weaponCfg.safe
+                                    ? 'bg-sky-500/20 text-sky-200'
+                                    : 'bg-rose-500/20 text-rose-300'
+                                }`}
+                              >
+                                {weaponCfg.safe
+                                  ? 'ปลอดภัย 100%'
+                                  : `พลาดลด -${weaponCfg.maxDropLevels === 2 ? '1..2' : '1'}`}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="text-xs text-amber-300 font-bold mt-1">ออร่าแดงสูงสุด +15!</div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="text-xs text-slate-400 mt-1">กรุณาสวมใส่อาวุธก่อนตีบวก</div>
+                      )}
                     </div>
                     <button
+                      type="button"
                       disabled={
-                        curRef >= 15 ||
-                        saveState.zeny < refineCost ||
-                        (needsOridecon && oriQty < 1)
+                        !equippedWeapon ||
+                        weaponRef >= 15 ||
+                        saveState.zeny < weaponCfg.zenyCost ||
+                        oriQty < weaponCfg.oreCost
                       }
-                      onClick={onRefineWeapon}
-                      className={`px-4 py-2.5 rounded-lg text-xs font-bold font-mono-num cursor-pointer ${
-                        curRef < 15 && saveState.zeny >= refineCost && (!needsOridecon || oriQty >= 1)
+                      onClick={() => {
+                        const res = onRefineItem('weapon');
+                        if (res) setRefineFeedback({ ...res, key: Date.now() });
+                      }}
+                      className={`py-2 px-3 rounded-lg text-xs font-bold font-mono-num cursor-pointer ${
+                        equippedWeapon &&
+                        weaponRef < 15 &&
+                        saveState.zeny >= weaponCfg.zenyCost &&
+                        oriQty >= weaponCfg.oreCost
                           ? 'ro-btn-gold'
                           : 'bg-slate-800 text-slate-500 cursor-not-allowed'
                       }`}
                     >
-                      {curRef >= 15
-                        ? 'ตีบวกเต็ม +15 แล้ว'
-                        : needsOridecon
-                          ? `ตีบวก +${curRef + 1} (${refineCost}z + 1 Oridecon)`
-                          : `ตีบวก +${curRef + 1} (${refineCost}z)`}
+                      {!equippedWeapon
+                        ? 'ไม่ได้ใส่อาวุธ'
+                        : weaponRef >= 15
+                          ? 'ตีบวกเต็ม +15 แล้ว'
+                          : weaponCfg.oreCost > 0
+                            ? `ตีบวก +${weaponCfg.nextLevel} (${weaponCfg.zenyCost.toLocaleString()}z + ${weaponCfg.oreCost} Ori)`
+                            : `ตีบวก +${weaponCfg.nextLevel} (${weaponCfg.zenyCost.toLocaleString()}z)`}
                     </button>
                   </div>
-                ) : (
-                  <div className="text-xs text-slate-400">กรุณาสวมใส่อาวุธก่อนตีบวก</div>
-                )}
+
+                  {/* Armor Refine Card */}
+                  <div className="p-3 rounded-xl bg-slate-950/75 border border-sky-400/35 flex flex-col justify-between gap-2.5">
+                    <div>
+                      <div className="text-[11px] font-bold text-sky-300 uppercase">ตีบวกชุดเกราะ (ใช้ Elunium)</div>
+                      {equippedArmor ? (
+                        <>
+                          <div className="font-bold text-white text-sm mt-0.5">
+                            +{armorRef} {equippedArmor.thaiName}
+                          </div>
+                          {armorRef < 15 ? (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] font-mono-num">
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                                สำเร็จ {Math.round(armorCfg.successRate * 100)}%
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded font-bold ${
+                                  armorCfg.safe
+                                    ? 'bg-sky-500/20 text-sky-200'
+                                    : 'bg-rose-500/20 text-rose-300'
+                                }`}
+                              >
+                                {armorCfg.safe
+                                  ? 'ปลอดภัย 100%'
+                                  : `พลาดลด -${armorCfg.maxDropLevels === 2 ? '1..2' : '1'}`}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="text-xs text-sky-300 font-bold mt-1">เกราะแกร่งสูงสุด +15!</div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="text-xs text-slate-400 mt-1">กรุณาสวมใส่ชุดเกราะก่อนตีบวก</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        !equippedArmor ||
+                        armorRef >= 15 ||
+                        saveState.zeny < armorCfg.zenyCost ||
+                        eluQty < armorCfg.oreCost
+                      }
+                      onClick={() => {
+                        const res = onRefineItem('armor');
+                        if (res) setRefineFeedback({ ...res, key: Date.now() });
+                      }}
+                      className={`py-2 px-3 rounded-lg text-xs font-bold font-mono-num cursor-pointer ${
+                        equippedArmor &&
+                        armorRef < 15 &&
+                        saveState.zeny >= armorCfg.zenyCost &&
+                        eluQty >= armorCfg.oreCost
+                          ? 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                          : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                      }`}
+                    >
+                      {!equippedArmor
+                        ? 'ไม่ได้ใส่เกราะ'
+                        : armorRef >= 15
+                          ? 'ตีบวกเต็ม +15 แล้ว'
+                          : armorCfg.oreCost > 0
+                            ? `ตีบวก +${armorCfg.nextLevel} (${armorCfg.zenyCost.toLocaleString()}z + ${armorCfg.oreCost} Elu)`
+                            : `ตีบวก +${armorCfg.nextLevel} (${armorCfg.zenyCost.toLocaleString()}z)`}
+                    </button>
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  * +0 ถึง +3 ปลอดภัย 100% · ตั้งแต่ +4 ขึ้นไปมีโอกาสพลาดและลดระดับ (-1 ถึง -2) · ยิ่งอาวุธและเกราะตีบวกสูง ยิ่งปลดล็อกดาเมจและลดดาเมจที่ได้รับ!
+                </div>
               </div>
 
               {/* Equipment Enchanting */}
@@ -1379,10 +1797,10 @@ export const GameModals: React.FC<GameModalsProps> = ({
                   <Wand2 className="w-4 h-4" />
                   สุ่มออฟชั่นเสริมพลัง (Equipment Enchanting)
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                   <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-2">
                     <div>
-                      <div className="font-bold text-white">
+                      <div className="font-bold text-white truncate">
                         อาวุธ: {equippedWeapon?.thaiName || 'ไม่มี'}
                       </div>
                       <div className="text-purple-300 mt-1">
@@ -1393,18 +1811,40 @@ export const GameModals: React.FC<GameModalsProps> = ({
                       type="button"
                       disabled={!equippedWeapon || oriQty < 1 || saveState.zeny < 800}
                       onClick={() => onEnchantItem('weapon')}
-                      className={`py-2 px-3 rounded-lg font-bold cursor-pointer ${
+                      className={`py-2 px-2.5 rounded-lg font-bold cursor-pointer ${
                         equippedWeapon && oriQty >= 1 && saveState.zeny >= 800
                           ? 'bg-purple-600 hover:bg-purple-500 text-white'
                           : 'bg-slate-800 text-slate-500 cursor-not-allowed'
                       }`}
                     >
-                      สุ่มออฟชั่นอาวุธ (1 Oridecon + 800z)
+                      สุ่มอาวุธ (1 Ori + 800z)
                     </button>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-2">
                     <div>
-                      <div className="font-bold text-white">
+                      <div className="font-bold text-white truncate">
+                        เกราะ: {equippedArmor?.thaiName || 'ไม่มี'}
+                      </div>
+                      <div className="text-purple-300 mt-1">
+                        {equippedArmor?.enchant?.label || 'ยังไม่มีออฟชั่น'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!equippedArmor || eluQty < 1 || saveState.zeny < 800}
+                      onClick={() => onEnchantItem('armor')}
+                      className={`py-2 px-2.5 rounded-lg font-bold cursor-pointer ${
+                        equippedArmor && eluQty >= 1 && saveState.zeny >= 800
+                          ? 'bg-purple-600 hover:bg-purple-500 text-white'
+                          : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                      }`}
+                    >
+                      สุ่มเกราะ (1 Elu + 800z)
+                    </button>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-white truncate">
                         หมวก: {saveState.equippedHeadgearId === 'none' ? 'ไม่ได้ใส่หมวก' : saveState.equippedHeadgearId}
                       </div>
                       <div className="text-purple-300 mt-1">
@@ -1415,13 +1855,13 @@ export const GameModals: React.FC<GameModalsProps> = ({
                       type="button"
                       disabled={saveState.equippedHeadgearId === 'none' || eluQty < 1 || saveState.zeny < 800}
                       onClick={() => onEnchantItem('headgear')}
-                      className={`py-2 px-3 rounded-lg font-bold cursor-pointer ${
+                      className={`py-2 px-2.5 rounded-lg font-bold cursor-pointer ${
                         saveState.equippedHeadgearId !== 'none' && eluQty >= 1 && saveState.zeny >= 800
                           ? 'bg-purple-600 hover:bg-purple-500 text-white'
                           : 'bg-slate-800 text-slate-500 cursor-not-allowed'
                       }`}
                     >
-                      สุ่มออฟชั่นหมวก (1 Elunium + 800z)
+                      สุ่มหมวก (1 Elu + 800z)
                     </button>
                   </div>
                 </div>
@@ -1816,16 +2256,16 @@ export const GameModals: React.FC<GameModalsProps> = ({
             <li>• เดิน: <span className="text-white font-bold">W A S D / ลูกศร</span>, คลิกพื้น, คลิกบน <span className="text-sky-300 font-bold">มินิแมพมุมขวาบน</span>, หรือคลิกชื่อภารกิจเพื่อเปิดลูกศรนำทาง 3D</li>
             <li>• พุ่งหลบ (Dodge): กด <span className="text-sky-300 font-bold">Shift</span> เพื่อพุ่งตัวหลบวงแดงของบอส</li>
             <li>• Auto-Battle & Auto-Heal: เปิด <span className="text-emerald-300 font-bold">AUTO (9)</span> (สลับได้ทั้งโหมดทั่วแมพ/อยู่กับที่), <span className="text-rose-300 font-bold">AutoHP / AutoSP</span> และ <span className="text-amber-300 font-bold">AutoSell</span></li>
-            <li>• ปุ่มลัด: <span className="text-amber-300 font-bold">1–3, Q, E</span> สกิลอาชีพ, <span className="text-amber-300 font-bold">G</span> ขี่/ลงสัตว์ขี่ (+40% ความเร็ว), <span className="text-amber-300 font-bold">4–8</span> ยา, <span className="text-amber-300 font-bold">M/I/C/K/V</span></li>
+            <li>• ปุ่มลัด: <span className="text-amber-300 font-bold">1–3, Q, E, R, F</span> สกิลอาชีพ (7 สกิล), <span className="text-amber-300 font-bold">G</span> ขี่/ลงสัตว์ขี่ (+40% ความเร็ว), <span className="text-amber-300 font-bold">4–8</span> ยา (เลข 8 ล้างดีบัพ!), <span className="text-amber-300 font-bold">M/I/C/K/V</span></li>
           </ul>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-700 rounded-xl p-4">
-          <h3 className="font-bold text-amber-300 text-sm mb-2">2. เปลี่ยนอาชีพคลาส 2 · จุติ Rebirth & ระบบชนะธาตุ +150%</h3>
+          <h3 className="font-bold text-amber-300 text-sm mb-2">2. 6 สายอาชีพ · จุติ Rebirth & ระบบเคลือบธาตุชนะทาง +150%</h3>
           <ul className="space-y-1.5 text-slate-300">
-            <li>• <span className="text-sky-300 font-bold">คลาส 2 (Base Lv.30 / Job Lv.20):</span> Knight, Hunter, Wizard, High Priest ปลดล็อกสกิล <span className="text-white font-bold">[Q]</span></li>
-            <li>• <span className="text-amber-300 font-bold">จุติ Rebirth (Base Lv.60 / Job Lv.30):</span> Lord Knight, Sniper, High Wizard, Champion ได้ออร่าทอง + แต้มเริ่มต้นมหาศาล + ท่าไม้ตาย <span className="text-white font-bold">[E]</span></li>
-            <li>• <span className="text-orange-300 font-bold">ชนะทางธาตุ (+150% ดาเมจ 2.5 เท่า!):</span> ไฟ &gt; ดิน &gt; ลม &gt; น้ำ &gt; ไฟ และ แสง ↔ มืด (นักธนูสลับลูกธนูธาตุได้ที่แถบด้านล่าง!)</li>
+            <li>• <span className="text-sky-300 font-bold">6 สายอาชีพ:</span> Swordsman (Knight), Archer (Hunter), Mage (Wizard), Priest (High Priest), <span className="text-orange-300 font-bold">Monk (Champion/Shura)</span> และ <span className="text-purple-300 font-bold">Assassin (Assassin Cross/Guillotine Cross)</span> — สลับสายอาชีพได้ที่เมนู "อาชีพ/จุติ"</li>
+            <li>• <span className="text-amber-300 font-bold">บอส MVP โหดขึ้น & ดีบัพ 5 ชนิด:</span> บอสมีพลังชีวิตและเกราะสูงขึ้นมาก พร้อมสกิลสาปคำสาป/เกราะแตก/เลือดไหล/เชื่องช้า/ใบ้สกิล (กด <span className="text-white font-bold">[Shift]</span> หลบวงแดง หรือใช้ผลไม้ Yggdrasil [8]/สกิลล้างดีบัพแก้ได้)</li>
+            <li>• <span className="text-orange-300 font-bold">เคลือบธาตุใช้ได้ทุกอาชีพ (+150% ดาเมจ 2.5 เท่า!):</span> ไฟ &gt; ดิน &gt; ลม &gt; น้ำ &gt; ไฟ และ แสง ↔ มืด กดเปลี่ยนธาตุได้ทันทีที่แถบด้านล่างหรือปุ่ม "ตารางธาตุ"</li>
           </ul>
         </div>
 
@@ -1836,6 +2276,21 @@ export const GameModals: React.FC<GameModalsProps> = ({
             <li>• <span className="text-purple-300 font-bold">หอคอยร้อยชั้น Endless Tower:</span> ไต่ระดับ 1–100F พร้อมบอส MVP ทุก 5 ชั้น และอัตราดรอปการ์ด/แร่ +55%</li>
             <li>• ทำ <span className="text-pink-300 font-bold">ภารกิจรายวัน</span> รับตั๋วสุ่ม <span className="text-pink-300 font-bold">ตู้กาชาปีก & หมวกแฟชั่น</span> สะสมใน <span className="text-emerald-300 font-bold">สมุดสะสม (Handbook)</span> เพื่อรับโบนัสสเตตัสถาวร</li>
           </ul>
+        </div>
+
+        <div className="bg-slate-900/80 border border-rose-500/40 rounded-xl p-4">
+          <h3 className="font-bold text-rose-300 text-sm mb-2">4. สถานะผิดปกติ (ดีบัพบอส MVP 5 ชนิด & วิธีแก้)</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {Object.entries(DEBUFF_META).map(([k, d]) => (
+              <div key={k} className="px-2.5 py-1.5 rounded-lg bg-slate-950/75 border border-slate-800 flex flex-col">
+                <span className="font-bold text-xs" style={{ color: d.color }}>{d.label}</span>
+                <span className="text-[11px] text-slate-300">{d.desc}</span>
+              </div>
+            ))}
+          </div>
+          <div className="text-[11px] text-emerald-300 mt-2">
+            วิธีแก้: กด <span className="font-bold">[8] Yggdrasil Berry</span>, ใช้สกิลสายล้างสถานะ (Cleanse), กด <span className="font-bold">[Shift]</span> หลบวงแดงบอส หรือวาร์ปกลับเมือง
+          </div>
         </div>
       </div>
     </ModalShell>

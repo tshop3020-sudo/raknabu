@@ -35,8 +35,8 @@ export function createGroundTexture(
 
   if (theme === 'cobble') {
     const bgGrad = ctx.createLinearGradient(0, 0, size, size);
-    bgGrad.addColorStop(0, '#afa796');
-    bgGrad.addColorStop(1, '#9d9483');
+    bgGrad.addColorStop(0, '#787166');
+    bgGrad.addColorStop(1, '#686157');
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, size, size);
 
@@ -45,15 +45,15 @@ export function createGroundTexture(
       for (let x = 0; x < size; x += tile) {
         const offset = (y / tile) % 2 === 0 ? 0 : tile / 2;
         const px = (x + offset) % size;
-        const base = 188 + ((x * 7 + y * 13) % 26);
+        const base = 132 + ((x * 7 + y * 13) % 22);
         const grad = ctx.createLinearGradient(px, y, px + tile, y + tile);
-        grad.addColorStop(0, `rgb(${base + 14}, ${base + 10}, ${base - 4})`);
-        grad.addColorStop(1, `rgb(${base - 12}, ${base - 16}, ${base - 24})`);
+        grad.addColorStop(0, `rgb(${base + 12}, ${base + 8}, ${base - 4})`);
+        grad.addColorStop(1, `rgb(${base - 14}, ${base - 18}, ${base - 24})`);
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.roundRect(px + 3, y + 3, tile - 6, tile - 6, 8);
         ctx.fill();
-        ctx.strokeStyle = 'rgba(72, 65, 55, 0.45)';
+        ctx.strokeStyle = 'rgba(42, 37, 31, 0.55)';
         ctx.lineWidth = 2;
         ctx.stroke();
       }
@@ -62,25 +62,25 @@ export function createGroundTexture(
   }
 
   if (theme === 'grass') {
-    // Rich painterly Ragnarok meadow with soft organic dappled turf
-    const baseGrad = ctx.createRadialGradient(size / 2, size / 2, 20, size / 2, size / 2, size * 0.85);
-    baseGrad.addColorStop(0, '#58ad4e');
-    baseGrad.addColorStop(0.6, '#489643');
-    baseGrad.addColorStop(1, '#3b8238');
+    // Rich painterly Ragnarok Origin meadow with sunlit rolling turf & wildflower flecks
+    const baseGrad = ctx.createRadialGradient(size / 2, size / 2, 16, size / 2, size / 2, size * 0.9);
+    baseGrad.addColorStop(0, '#6bc956');
+    baseGrad.addColorStop(0.55, '#52ad47');
+    baseGrad.addColorStop(1, '#3d903a');
     ctx.fillStyle = baseGrad;
     ctx.fillRect(0, 0, size, size);
 
-    // Soft organic meadow patches (seamless radial blobs)
+    // Soft sunlit & mossy meadow patches (seamless radial blobs)
     const patchColors = [
-      'rgba(124, 204, 88, 0.3)',
-      'rgba(54, 126, 56, 0.25)',
-      'rgba(163, 230, 118, 0.18)',
-      'rgba(34, 102, 48, 0.2)',
+      'rgba(163, 230, 110, 0.34)',
+      'rgba(58, 138, 58, 0.24)',
+      'rgba(217, 249, 157, 0.2)',
+      'rgba(34, 108, 48, 0.22)',
     ];
-    for (let i = 0; i < 150; i++) {
+    for (let i = 0; i < 180; i++) {
       const cx = (Math.sin(i * 12.9898) * 0.5 + 0.5) * size;
       const cy = (Math.cos(i * 78.233) * 0.5 + 0.5) * size;
-      const r = 20 + (i % 5) * 14;
+      const r = 18 + (i % 6) * 13;
       const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
       g.addColorStop(0, patchColors[i % patchColors.length]);
       g.addColorStop(1, 'rgba(0,0,0,0)');
@@ -90,11 +90,16 @@ export function createGroundTexture(
       ctx.fill();
     }
 
-    // Painterly grass blade strokes
-    for (let i = 0; i < 780; i++) {
+    // Layered painterly grass strokes
+    for (let i = 0; i < 920; i++) {
       const gx = (Math.sin(i * 31.7) * 0.5 + 0.5) * size;
       const gy = (Math.cos(i * 19.3) * 0.5 + 0.5) * size;
-      ctx.strokeStyle = i % 3 === 0 ? 'rgba(190, 242, 134, 0.45)' : 'rgba(28, 86, 36, 0.34)';
+      ctx.strokeStyle =
+        i % 4 === 0
+          ? 'rgba(217, 249, 157, 0.52)'
+          : i % 3 === 0
+            ? 'rgba(134, 239, 172, 0.36)'
+            : 'rgba(22, 82, 34, 0.34)';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(gx, gy);
@@ -102,21 +107,23 @@ export function createGroundTexture(
       ctx.stroke();
     }
 
-    // Clover & wildflower petals
-    for (let i = 0; i < 42; i++) {
+    // Tiny daisies & clover blossoms
+    for (let i = 0; i < 56; i++) {
       const fx = (Math.sin(i * 45.1) * 0.5 + 0.5) * size;
       const fy = (Math.cos(i * 63.9) * 0.5 + 0.5) * size;
       ctx.fillStyle =
         i % 4 === 0
-          ? 'rgba(254, 240, 138, 0.9)'
+          ? 'rgba(254, 240, 138, 0.92)'
           : i % 4 === 1
-            ? 'rgba(249, 168, 212, 0.85)'
-            : 'rgba(255, 255, 255, 0.85)';
+            ? 'rgba(249, 168, 212, 0.88)'
+            : i % 4 === 2
+              ? 'rgba(186, 230, 253, 0.88)'
+              : 'rgba(255, 255, 255, 0.9)';
       ctx.beginPath();
-      ctx.arc(fx, fy, 2.6, 0, Math.PI * 2);
+      ctx.arc(fx, fy, 2.7, 0, Math.PI * 2);
       ctx.fill();
     }
-    return finalizeTexture(canvas, anisotropy, 10, true);
+    return finalizeTexture(canvas, anisotropy, 12, true);
   }
 
   if (theme === 'bamboo') {
@@ -181,23 +188,73 @@ export function createWaterTexture(anisotropy = 4): THREE.CanvasTexture {
   const size = 256;
   const [canvas, ctx] = createCanvas(size);
   const grad = ctx.createLinearGradient(0, 0, size, size);
-  grad.addColorStop(0, '#0369a1');
+  grad.addColorStop(0, '#0284c7');
   grad.addColorStop(0.5, '#0ea5e9');
-  grad.addColorStop(1, '#38bdf8');
+  grad.addColorStop(1, '#22d3ee');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
 
-  // Shimmering caustic waves + bright water specular streaks
-  for (let i = 0; i < 32; i++) {
-    const y = (i / 32) * size;
-    ctx.strokeStyle = i % 2 === 0 ? 'rgba(224, 242, 254, 0.55)' : 'rgba(125, 211, 252, 0.38)';
-    ctx.lineWidth = i % 3 === 0 ? 3 : 2;
+  // Shimmering caustic waves + bright water specular foam streaks
+  for (let i = 0; i < 36; i++) {
+    const y = (i / 36) * size;
+    ctx.strokeStyle =
+      i % 3 === 0
+        ? 'rgba(240, 249, 255, 0.65)'
+        : i % 2 === 0
+          ? 'rgba(186, 230, 253, 0.45)'
+          : 'rgba(103, 232, 249, 0.35)';
+    ctx.lineWidth = i % 4 === 0 ? 3.2 : 1.8;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.bezierCurveTo(size * 0.33, y + 14, size * 0.66, y - 14, size, y);
     ctx.stroke();
   }
-  return finalizeTexture(canvas, anisotropy, 5, true);
+  return finalizeTexture(canvas, anisotropy, 6, true);
+}
+
+export function createDirtPathTexture(anisotropy = 4): THREE.CanvasTexture {
+  const size = 256;
+  const [canvas, ctx] = createCanvas(size);
+  const grad = ctx.createLinearGradient(0, 0, size, 0);
+  grad.addColorStop(0, '#9a8462');
+  grad.addColorStop(0.15, '#c7b28a');
+  grad.addColorStop(0.5, '#d6c39c');
+  grad.addColorStop(0.85, '#c7b28a');
+  grad.addColorStop(1, '#9a8462');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Soft pebble & footpath wear variation
+  for (let i = 0; i < 160; i++) {
+    const x = (Math.sin(i * 19.3) * 0.5 + 0.5) * size;
+    const y = (Math.cos(i * 41.7) * 0.5 + 0.5) * size;
+    const r = 3 + (i % 5) * 2.2;
+    ctx.fillStyle =
+      i % 3 === 0
+        ? 'rgba(120, 96, 66, 0.25)'
+        : i % 3 === 1
+          ? 'rgba(245, 235, 208, 0.24)'
+          : 'rgba(148, 134, 114, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, r * 1.2, r * 0.85, (i % 7) * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Cobblestone edging along left & right path borders
+  for (let y = 8; y < size; y += 28) {
+    for (const edgeX of [14, size - 14]) {
+      ctx.fillStyle = y % 56 === 8 ? '#a8a29e' : '#94a3b8';
+      ctx.beginPath();
+      ctx.roundRect(edgeX - 10, y - 9, 20, 18, 6);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+  const tex = finalizeTexture(canvas, anisotropy, 1, true);
+  tex.repeat.set(1, 10);
+  return tex;
 }
 
 export function createWoodTexture(anisotropy = 4): THREE.CanvasTexture {

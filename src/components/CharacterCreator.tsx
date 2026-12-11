@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { Crosshair, Shield, Sparkles, HeartHandshake, Play, RotateCw, Swords } from 'lucide-react';
+import { Crosshair, Flame, Shield, Sparkles, HeartHandshake, Play, RotateCw, Swords } from 'lucide-react';
 import {
+  getSkillKeyLabel,
   HAIR_COLORS,
   HEADGEARS,
   JOB_INFO,
@@ -297,8 +298,8 @@ export const CharacterCreator: React.FC<CharacterCreatorProps> = ({
           <div className="lg:col-span-4 ro-panel rounded-xl p-4 flex flex-col gap-4">
             <h2 className="text-base font-bold text-amber-300">1. เลือกสายอาชีพ (Class)</h2>
 
-            <div className="grid grid-cols-1 gap-2.5">
-              {(['swordsman', 'archer', 'mage', 'priest'] as JobClass[]).map((jobKey) => {
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {(['swordsman', 'archer', 'mage', 'priest', 'monk', 'assassin'] as JobClass[]).map((jobKey) => {
                 const info = JOB_INFO[jobKey];
                 const active = custom.job === jobKey;
                 const Icon =
@@ -308,7 +309,11 @@ export const CharacterCreator: React.FC<CharacterCreatorProps> = ({
                       ? Crosshair
                       : jobKey === 'mage'
                         ? Sparkles
-                        : HeartHandshake;
+                        : jobKey === 'priest'
+                          ? HeartHandshake
+                          : jobKey === 'monk'
+                            ? Flame
+                            : Swords;
                 return (
                   <button
                     key={jobKey}
@@ -316,20 +321,20 @@ export const CharacterCreator: React.FC<CharacterCreatorProps> = ({
                       soundEngine.playClick();
                       setCustom((prev) => ({ ...prev, job: jobKey }));
                     }}
-                    className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                    className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
                       active
                         ? 'bg-amber-500/15 border-amber-400 text-white'
                         : 'bg-slate-900/70 border-slate-700/70 text-slate-300 hover:border-slate-500'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-bold text-sm">
-                        <Icon className="w-4 h-4" style={{ color: info.accent }} />
-                        <span>{info.thaiName}</span>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 font-bold text-xs sm:text-sm min-w-0">
+                        <Icon className="w-4 h-4 shrink-0" style={{ color: info.accent }} />
+                        <span className="truncate">{info.thaiName}</span>
                       </div>
-                      <span className="text-xs text-slate-400">{info.role}</span>
+                      <span className="text-[10px] text-slate-400 shrink-0">{info.role}</span>
                     </div>
-                    <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
+                    <p className="text-[11px] text-slate-300 mt-1 leading-snug line-clamp-2">
                       {info.summary}
                     </p>
                   </button>
@@ -340,20 +345,24 @@ export const CharacterCreator: React.FC<CharacterCreatorProps> = ({
             {/* Active Class Skills */}
             <div className="border-t border-slate-700/70 pt-3 flex flex-col gap-2">
               <div className="text-xs font-bold text-slate-300">
-                สกิลประจำอาชีพ {jobInfo.name}
+                สกิลประจำอาชีพ {jobInfo.name} (7 สกิล: 1–3, Q, E, R, F)
               </div>
-              {skills.map((sk) => (
-                <div
-                  key={sk.id}
-                  className="bg-slate-900/80 border border-slate-700/60 rounded-lg px-3 py-2"
-                >
-                  <div className="flex items-center justify-between text-xs font-semibold">
-                    <span style={{ color: sk.color }}>{sk.thaiName}</span>
-                    <span className="font-mono-num text-sky-300">SP {sk.spCost} · CD {sk.cooldown}s</span>
+              <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-1">
+                {skills.map((sk) => (
+                  <div
+                    key={sk.id}
+                    className="bg-slate-900/80 border border-slate-700/60 rounded-lg px-3 py-2"
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold gap-2">
+                      <span className="truncate" style={{ color: sk.color }}>
+                        [{getSkillKeyLabel(sk.hotkey)}] {sk.thaiName}
+                      </span>
+                      <span className="font-mono-num text-sky-300 shrink-0">SP {sk.spCost} · CD {sk.cooldown}s</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">{sk.description}</p>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-0.5">{sk.description}</p>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
 
